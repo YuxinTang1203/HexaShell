@@ -557,3 +557,37 @@ def test_mixed_current_and_stale_mask_views_invalidate_entire_measurement(native
     assert link["source_image_id"] and v.frame_context(link["source_image_id"])["current_camera_pixels"]
     assert link["view_image_ids"]["left_wrist"] is None
     assert not link["current_eligible"]
+
+
+def test_integer_refresh_uses_fresh_native_measurement_only_for_unique_instance(native):
+    v, r = native.v, native.robot
+    with pytest.raises(CallFailed, match="numbered mask"):
+        r.measure(1)
+    v.before_tool()
+    original = r.measure("red block")
+    first, = v.after_tool()["measurement_evidence"]
+    r.wait(1)
+    v.before_tool()
+    refresh = r.measure(original.id)
+    link, = v.after_tool()["measurement_evidence"]
+    assert refresh.id == original.id and refresh.seq != original.seq and refresh.found
+    assert link["selection"] == "remeasure" and link["current_eligible"]
+    assert link["prior_measurement_id"] == first["measurement_id"]
+    assert link["candidate_number"] is None and link["binding_id"] is None
+    assert any(e["kind"] == "openvl_instance_id_resolved" for e in native.events)
+    with pytest.raises(CallFailed, match="numbered mask"):
+        r.measure(original.id + 1)
+    ground(v)
+    with pytest.raises(CallFailed, match="numbered mask"):
+        r.measure(original.id)
+    assert r.measure(refresh).id == original.id
+
+
+def test_integer_refresh_rejects_multiple_instances(native):
+    r = native.robot
+    first = r.measure("red block")
+    second = r.measure("blue block")
+    assert first.id != second.id
+    with pytest.raises(CallFailed, match="numbered mask"):
+        r.measure(second.id)
+    assert r.measure(second).id == second.id

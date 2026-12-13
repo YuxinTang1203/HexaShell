@@ -554,3 +554,23 @@ def test_observation_pattern_is_review_input_not_completion_evidence(run):
             assert "execution_feedback" not in payload and "grasp_guidance" not in payload
             assert "unreviewed_measurement" not in payload["decision"]
     assert result["research"]["proactive_attempts"] == 2
+
+
+def test_instance_id_refresh_replaces_geometry_and_reaches_pos(run):
+    pytest.importorskip("openvlharness")
+    result, _, events, _ = run([
+        [fakes.python_call("o = robot.measure('red block'); assert o.found")],
+        [fakes.python_call("robot.wait(1); t = robot.measure(o.id); assert t.found and t.id == o.id")],
+        [fakes.python_call("assert robot.fast_grasp(t) and robot.agp(t).cameras")],
+        [fakes.finish_call()],
+    ], pos_budget_fraction=0)
+    resolved, = [e for e in events if e["kind"] == "openvl_instance_id_resolved"]
+    old, new = [e for e in events if e["kind"] == "openvl_measurement_linked"]
+    assert new["prior_measurement_id"] == old["measurement_id"] == resolved["prior_measurement_id"]
+    assert new["source_step"] > old["source_step"]
+    assert new["selection"] == "remeasure" and new["binding_id"] is None
+    state, handoff = [e["context"] for e in events if e["kind"] == "research_context"][2].split(
+        "\nCOMPOSITE_HANDOFF\n")
+    assert json.loads(handoff)["latest_measurement"]["current_eligible"]
+    assert json.loads(state.removeprefix("POS_CONTEXT\n"))["decision"]["unreviewed_measurement"] == "obs-2"
+    assert result["research"]["gaph"]["agp_opened"] == 1 and result["step"] == 1

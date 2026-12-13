@@ -624,3 +624,24 @@ def test_measurement_requires_native_and_latest_link_freshness(pos, native, link
     assert report["current_eligible"] is (native and linked)
     assert ("center_xyz" in report) is (native and linked)
     assert ("unreviewed_measurement" in pos.executor_state()["decision"]) is (native and linked)
+
+
+def test_question_reference_never_substitutes_for_an_achievement_or_authorizes_an_action(pos):
+    pos.adaptive = True
+    state = candidate()
+    state["epistemic"] = [{"id": "shape", "target": "Verify shape", "entities": ["block"]}]
+    state["active_gap"] = {"type": "epistemic", "id": "shape"}
+    review = audit()
+    review["directive"].update(goal_id="shape", mode="observe", next_step="Do not forward this motion",
+                               decision_critical_missing="Is the side unobstructed?")
+    pos.before_request(Script(state, review))
+    decision = pos.executor_state()["decision"]
+    assert decision["observation_focus"] == "Is the side unobstructed?"
+    assert decision["goal"]["id"] == "pick" and not pos.directive
+    assert "Do not forward" not in pos.runtime_context()
+    pos.begin_cell()
+    pos.after_cell("updated", [{"name": "look"}])
+    assert "observation_focus" not in pos.executor_state()["decision"]
+    review["directive"]["goal_id"] = "unknown"
+    pos.before_request(Script(state, review))
+    assert "observation_focus" not in pos.executor_state()["decision"] and not pos.directive

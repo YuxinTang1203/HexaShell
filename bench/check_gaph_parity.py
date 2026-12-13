@@ -72,7 +72,20 @@ def compare(reference, paths):
             snapshot = (target.id, target.step)
             data = dict(snapshot_id=snapshot, sources={}, legal_pairs=legal_pairs(archived, target.center))
             old = ReferenceWorkspace(archived, data, check_current=lambda: None)
-            new = GeometryWorkspace(frames, target.center, snapshot, check_current=lambda: None)
+            section = dict(open_gap_m=ROBODOJO.gripper.open_gap_m,
+                           xyz=plan["contact"]["xyz"] if plan else None, yaw=target.grip_yaw)
+            new = GeometryWorkspace(frames, target.center, snapshot, check_current=lambda: None, section=section)
+            # This optional overlay is new. Track its coverage separately from
+            # comparisons against the original Fast and AGP implementations.
+            check = new.grip_section()
+            if check["status"] == "estimated":
+                assert check["projected_width_m"] > 0 and np.isfinite(check["centered_xyz"]).all()
+                np.testing.assert_allclose(check["opening_margin_m"] + check["projected_width_m"],
+                                           ROBODOJO.gripper.open_gap_m)
+                counts["section_estimated"] += 1
+            else:
+                assert check["status"] == "unknown" and check["projected_width_m"] is None
+                counts["section_unknown_" + check["reason"]] += 1
             equal(old.cameras, new.cameras)
             equal(old.pairs, new.pairs)
             layouts[path.parents[2].name] += 1

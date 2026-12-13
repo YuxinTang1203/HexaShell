@@ -47,7 +47,16 @@ def metrics(folder, result):
         or len(schedules) != research["maintenance_rounds"]
     ):
         raise ValueError(f"Inconsistent records in {folder}")
+    links = [e for e in events if e["kind"] == "openvl_measurement_linked"]
+    # Count recorded usage, not whether the executor adopted a recommendation.
     return {
+        "measurements": sum(e["kind"] == "measure" for e in events),
+        "measurement_links": len(links),
+        "refresh_links": sum(e["selection"] == "remeasure" for e in links),
+        "fast_calls": sum(e["kind"] == "minimal_fast" for e in events),
+        "agp_opened": sum(e["kind"] == "minimal_agp" for e in events),
+        "execution_patterns": sum(e["kind"] == "execution_pattern" for e in events),
+        "pos_directives": sum(e["kind"] == "progress_directive" for e in events),
         "score": int(result["success"]) * 100,
         "steps": result["step"],
         "requests": len(requests),

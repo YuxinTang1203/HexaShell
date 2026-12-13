@@ -59,6 +59,7 @@ class OpenVL:
         self._mask_bindings = {}
         self._measurements = deque(maxlen=8)
         self._last_measurement = {}
+        self._refresh_id = None
         self.history = PassiveVisualHistory(self)
         if self.root is not None:
             self.history.safely(self.root.mkdir, parents=True, exist_ok=True)
@@ -439,6 +440,8 @@ class OpenVL:
         if self.host.over():
             raise ValueError("The episode has ended")
         self.autonomous_tool_calls += 1
+        if name in ("Visual_Grounding_Tool", "Zoom_In_Tool", "Recall_Images"):
+            self._refresh_id = None
         try:
             result = self._invoke(name, args)
         except ValidationError as exc:
@@ -582,6 +585,7 @@ class OpenVL:
             # rejected must not turn a not-found result into a choice.
             row["route_status"] = "no_usable_instance"
         elif assessment["choice_required"]:
+            self._refresh_id = None
             row["route_status"] = "choice_required" if name == "measure" else "explicit_mask_list"
             self._deliver(row)
             # Keep the complete native payload in the event log. Duplicated
@@ -610,6 +614,10 @@ class OpenVL:
         result = error = None
         try:
             result = self._dispatch(name, args, kwargs)
+            if name == "find" and result:
+                self._refresh_id = None
+            if isinstance(result, Thing):
+                self._refresh_id = result.id if result.found else None
             if isinstance(result, Thing) and result.id:
                 # A failed remeasurement also supersedes an earlier success.
                 self._last_measurement[result.id] = f"measure_{self.history.call_index}"
@@ -663,6 +671,22 @@ class OpenVL:
                         self._mask_bindings.update({m.id: binding for m in result})
                 return result
             if name == "measure":
+                # Fast and AGP take integer instance IDs. Recover that spelling
+                # only for one previously measured, unambiguous object. Never
+                # resolve a candidate number or list index, or reuse old poses.
+                if type(target) is int:
+                    known = self.host.scene.things()
+                    if (target != self._refresh_id or len(known) != 1 or known[0].id != target
+                            or set(self._last_measurement) != {target}):
+                        raise ValueError("Pass the measured Thing to robot.measure(o). For a numbered mask "
+                                         "use robot.locate_candidate(binding_id, n).")
+                    self.event("instance_id_resolved", instance_id=target,
+                               prior_measurement_id=self._last_measurement[target])
+                    target = known[0]
+                    if args:
+                        args = (target, *args[1:])
+                    else:
+                        kwargs = {**kwargs, "target": target}
                 result = self.host.dispatch(name, args, kwargs)
                 binding = self._mask_bindings.get(target.id) if isinstance(target, Mask) else None
                 if binding is not None:

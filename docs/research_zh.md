@@ -45,6 +45,11 @@ if o.found:
     if p is not None:
         print(robot.goto(**p["pregrasp"], dry_run=True))
     w = robot.agp(o)
+    section = w.grip_section()
+    if section["status"] == "estimated":
+        print(section["projected_width_m"], section["min_side_margin_m"])
+    else:
+        print(section["reason"])
     cam = w.cameras[0]
     hits = w.on_plane(cam, w.pixels(cam), o.top)
     print(hits["xyz"][hits["valid"]].shape, w.pairs)
@@ -52,7 +57,11 @@ if o.found:
 
 `dry_run=True` 只检查指定姿态的可达性。原生运动用 `robot.goto`，夹爪参数为 `grip`。AGP 像素为行、列，原生投影接口为 x、y。世界距离使用米，角度使用度。AGP 另提供 `rays`、`project`、`triangulate`、`fit_axis`、`fit_plane`、`extent` 和 `slice_points`。精简版不包含旧版候选库、强制执行、自动补抬或 CIE。
 
+AGP 的 `grip_section(xyz=None, yaw=None)` 沿指定位置的水平闭合方向检查局部截面。默认使用 Fast 的接触点和测量方向。缺少默认值时，可指定世界坐标和角度。它在各相机掩码的共同投影范围内估计宽度。`opening_margin_m` 是夹爪最大开口减去投影宽度，`min_side_margin_m` 是保持输入中心时两边余量中的较小值。`centered_xyz` 给出截面中点。遇到遮挡、断裂或边缘不全时会返回 `unknown` 及原因。估计依赖假设高度和分割质量，不能证明接触或可达。若夹持中，再执行带 `grip="open"` 的 Fast 建议会打开夹爪。
+
 OpenVL 的 `visual_data`、`visual_candidate`、`visual_project`、`locate_candidate`、`visual_find` 和 `visual_context` 在单元中可直接调用，也可通过 `robot` 调用。普通 `robot.look("head")` 保留未标注像素。带标记的图、裁剪图和过时的帧不作为当前原始证据。每次回复最多交付 8 张新图，超出后会提示下一轮再请求。OpenVL 和 GAPH 需要可用的 SAM3，初始化失败会记录错误。
+
+需要换视角时，保留原生 `Thing`，用 `o = robot.measure(o, cams="auto")` 复测并核对 `o.found` 和 `o.views`。建议始终传 `Thing`。OpenVL 额外兼容 `robot.measure(o.id)`，仅当本局只有一个已测量的实例、整数与其 ID 完全一致且没有新候选待选时才进行原生复测。多实例、未知编号或新一轮候选选择时会提示显式传对象或选择掩码。日志 `openvl_instance_id_resolved` 记录转换。编号图的候选编号、实例 ID 和 `robot.things` 列表下标各有含义。可以用 `next(t for t in robot.things if t.id == saved_id)` 查找已有实例。即使步数未变，也要为新测量重新打开 AGP。混用新旧视角的测量仍由原生接口返回，但不可用作当前抓取几何。
 
 主动提交 `finish(status="success", summary=...)` 时，PoS 需要当前证据和整任务审核。未批准时，智能体获得原因并可继续。其他结束状态保留原生语义。仿真器可以先自动结束，最终成绩始终来自 RoboDojo。默认给维护分配总预算的 20%，按剩余预算和阶段数安排调用，预留执行与结束审核时间。用 `HEXASHELL_POS_BUDGET_FRACTION` 和 `HEXASHELL_POS_STAGE_S` 调整。脚本模式不消费辅助模型请求。
 
@@ -60,9 +69,12 @@ OpenVL 的 `visual_data`、`visual_candidate`、`visual_project`、`locate_candi
 
 启用 PoS 后，默认使用 `HEXASHELL_POS_ADAPTIVE=1`。开局保留原始任务作为未完成目标。每个工具执行后，本地更新动作结果、测量来源、证据时效、子目标和失败反馈。未调用模型维护时，执行上下文的状态标记为 `local_tracking`。若维护失败，状态会显示失败原因。不把夹持反馈或执行模型自述升级为已完成的任务。
 
+PoS 的主要职责是根据公开证据维护物理实体、属性和关系（`world`），区分尚待确认的信息（`epistemic`）和原任务未完成的目标（`achievement`），并维护当前关注项（`active_gap`）。执行和审核模型共享 `decision`。它标明上次审核到哪一步、当前目标、未完成目标编号和新观测来源。动作、测量和意图按原始时序保留。审核可以调整下一步目标，不会改写刚才那次尝试属于哪个目标。新反馈会撤下已使用的动作建议，保留经审核的目标。若独立审核明确拒绝候选、随后修复也失败，审核疑点仍可见，拒绝的状态和动作建议不会生效。
+
 正常执行期间，额外的模型维护需要同时满足事件条件、原有调度规则、剩余时间和请求预算。以下情况会申请维护。
 
-- 最近一次反馈报告滑脱或空抓。
+- 尚未进行过维护，收到第一次带中心坐标且仍有效的测量。同一轮内又执行了运动，旧测量不触发审核。当前 Fast 或 AGP 提示和执行反馈可以供审核参考，建议本身不能作为物理证据。
+- 最近一次反馈报告滑脱或空抓，或执行记录显示了重复模式。
 - 连续两次工具失败。最后一次为可达性预检时，不因预检失败本身发起模型审核。
 - 连续至少 6 个未执行运动的 Python 单元，并且距上次维护已过至少 6 个执行回合。
 - 距上次维护或开局已过 12 个执行回合，仍有待处理证据。
@@ -70,6 +82,8 @@ OpenVL 的 `visual_data`、`visual_candidate`、`visual_project`、`locate_candi
 默认 32 次共享 HTTP 尝试、480 秒策略预算、维护比例 20%。普通维护最多使用 `max(0, floor(32 × 0.2) - 2) = 4` 次 HTTP 尝试，含重试。普通维护不能用掉给下一次执行和最终审核预留的请求，也不能动用最后一组审核的时间。执行请求仍会消耗全局额度。若 `research_max_requests=0`，仅由时间和事件约束普通维护。小预算下普通维护可能完全由本地跟踪代替。
 
 默认上限下，普通维护最多完成两组状态生成和审核。原版 PoS 的循环检测需要四次有进度评分的状态更新，仅靠这两组审核无法启动。短局仍根据每次动作反馈提示失败原因和恢复办法。研究长任务的循环检测时，请为更多审核配置足够的请求和时间预算，并核对 `health.window_ready`。
+
+执行层另有一个有界的本地检查，最近六次观察和失败分别记录。连续三次相同观察、两轮长度为 2 或 3 的相同序列、同一操作重复失败或同臂重复空抓时，`execution_feedback` 给出涉及的观察编号和可尝试的改变。图像使用已登记的像素摘要，实际运动会清空观察记录，目标切换会清空两类记录。预检不计为失败循环。检查本身不调用模型，也不判定任务进展和完成，提示不强制执行。维护调度仍受上述预算约束。可在事件日志中搜索 `execution_pattern`。
 
 主动提交成功时，先检查最后一次运动后有没有可用的原始相机图。缺图时直接要求补拍。证据齐备时仍需独立审核整项任务，最终审核不受普通维护次数限制，但遵守共享总预算。审核格式错误只重试审核，明确驳回仍需修正候选并再次接受审核。若候选只含一个 `world` 对象，且内部恰好是三个物理记录字段和三个任务字段，解析器会把任务字段恢复至原有层级，记录 `pos_world_unpacked`，再执行相同的结构、时效和审核检查。缺项、混杂或冲突不会触发这项兼容处理。审核失败不会提交候选或清除待审证据。仿真器自行结束的局仍按官方判定记录。
 
@@ -83,7 +97,7 @@ OpenVL 的 `visual_data`、`visual_candidate`、`visual_project`、`locate_candi
 
 ### 从候选到动作的检查方法
 
-- 先看 `events.jsonl` 中的 `openvl_measurement_linked`。自动文本测量、编号选择和先 `find` 再测量掩码会记录来源。只有能唯一匹配时才标注编号。收到来源记录不代表模型收到新的图像。
+- 先看 `events.jsonl` 中的 `openvl_measurement_linked`。自动文本测量、编号选择、像素、原生掩码和同一实例复测会记录来源。复测保留 `prior_measurement_id` 和各视角的 `view_image_ids`，不继承旧候选编号。可用 `robot.visual_context("measure_2")` 追查实际返回的测量 ID。只有能唯一匹配时才标注编号。收到来源记录不代表模型收到新的图像。
 - 再看 `research_context`。PoS 在 `COMPOSITE_HANDOFF` 中提示最新测量、动作和夹爪反馈。跨动作的旧测量会去掉坐标。即使步数没变，同一实例复测也会使之前的来源失效。审核未通过时，保留此前的任务状态和待审核证据。核对 `current_eligible` 与观察序号，避免把先前的判断当作新结果。
 - 对于尚未使用几何工具的当前测量，下一次执行请求会收到一次抓取提示。当测得的整体宽度超过夹爪开口或缺少方向时，提示模型考虑用 AGP 检查局部。模型仍可选择原生驱动。Fast 保留支撑面净空，并检查当前夹爪姿态需要的桌面净空。预检从当前机械臂姿态出发，不能把两次独立预检视为整条路径已通过。
 - `result.json` 的 `research.gaph` 分开统计提示、Fast 调用、返回有效建议和打开 AGP 的次数。是否采用建议要回查 `cells.jsonl` 与驱动反馈。打开 AGP 不代表做了几何运算，返回建议不代表执行成功。
@@ -114,7 +128,25 @@ bash scripts/check_research.sh
 ../pos-openvl-reproduction/.venv/bin/python -B bench/check_gaph_parity.py --reference ../pos-openvl-perception-transfer-study
 ```
 
-## 2026 年 12 月 14 日的本机验证
+## 三模块适配复测
+
+2026 年 12 月 14 日，使用 `general_pickup` 的种子与布局 0/8、1/19、2/25。两侧均启用三个模块，使用 Qwen3.8-Flash、Driver v2、本地 SAM3、每局 200 步、480 秒和 32 次共享请求。每个版本每组各跑一局，含失败局。
+
+| 指标 | 22fd54c | 269e3a6 |
+|---|---:|---:|
+| 官方成功数 | 2/3 | 2/3 |
+| 每局 PoS 维护时间 | 22.99 秒 | 16.09 秒 |
+| 每局维护 Token（含缓存） | 49,896 | 24,415 |
+| 每局策略总时间 | 103.60 秒 | 90.07 秒 |
+| 每局平均后再取均值的 PoS 上下文字符数 | 2,649 | 4,225 |
+| OpenVL 来源记录 / 原生测量记录 | 3/11 | 9/9 |
+| 通过审核的状态更新总数 | 2 | 3 |
+
+两个版本都完成滚筒刷和扩展坞，浇水壶均耗尽请求。联测版在每局首次有效测量后审核。滚筒刷整体用时增加 9.7 秒，扩展坞节省 42.2 秒，浇水壶节省 8.1 秒。AGP 有两次局部截面无法估计，一次估计宽度比夹爪开口大 1.5 mm。三局未触发本地循环提示。样本小且复用开发场景，未证明成功率改善或单模块贡献。
+
+联测之后还补了两项兼容处理。扩展坞零动作脚本验证了唯一实例 ID 的原生复测和旧几何失效。回放三局审核回复时，原有状态提交结果保持一致。若独立审核通过，但观察建议的目标编号指向当前知识缺口，`decision.observation_focus` 只保留待确认信息，下一条反馈到达后撤下。该编号不能替代任务目标，也不能让指向错误目标的动作建议生效。以上两处修改未计入表中成绩。
+
+## 早期移植验证记录（按需维护改动前）
 
 在单独安装的 Python 3.11 环境运行，策略环境中没有 `pyrualean`。使用 RTX 5080、RoboDojo 自带的 XPolicyLab 客户端和本地 SAM3。评测使用原始任务说明，关闭额外技能和评分阶梯。
 

@@ -174,6 +174,18 @@ observation. A newer result supersedes any previous next-step advice.
             decision["reviewed_question"] = next(
                 row["target"] for row in self.belief["epistemic"] if row["id"] == gap["id"]
             )
+            # A reviewer may name the active question instead of an achievement.
+            # Retain only its information need, never the misaddressed action.
+            advice = self.pending_directive or {}
+            if (
+                not final
+                and self.committed_sequence == self.sequence
+                and self.last_status == "committed"
+                and advice.get("mode") == "observe"
+                and advice.get("goal_id") == gap["id"]
+                and advice.get("decision_critical_missing")
+            ):
+                decision["observation_focus"] = advice["decision_critical_missing"]
         if self.review_concern:
             decision["unverified_review_concern"] = {
                 **copy.deepcopy(self.review_concern),
