@@ -1,0 +1,359 @@
+# Copyright 2026 PyRUA-Lean Contributors. Adapted for HexaShell, Apache-2.0.
+"""Offline RoboDojo integration using real HexaShell cameras, mask registration, geometry and kernel."""
+from types import SimpleNamespace
+import json
+
+import numpy as np
+import pytest
+
+pytest.importorskip("openvlharness")
+pytest.importorskip("pycocotools")
+
+from hexashell.kernel.host import CallFailed, Kernel
+from hexashell.research.openvl import OpenVL
+from hexashell.research.openvl.routing import assess_ambiguity
+from hexashell.research.proxy import extend
+from hexashell.robot.host import RobotHost
+from hexashell.robot.proxy import Robot
+from hexashell.robot.results import Thing
+from hexashell.state import parse_obs
+from test_vision import scene_and_table  # noqa: F401
+
+
+@pytest.fixture
+def native(scene_and_table, tmp_path):  # noqa: F811
+    scene, table = scene_and_table
+
+    def act(action):
+        table.apply(action)
+        return table.step + 1, table.obs()
+
+    pictures, events, measured = [], [], []
+    host = RobotHost(SimpleNamespace(over=False, act=act), parse_obs(table.obs(), 1), scene=scene,
+                     attach=lambda *args: pictures.append(args))
+    v = OpenVL(host, events.append, root=tmp_path / "visual", initial_images=host.snap.images,
+               measured=measured.append)
+    return SimpleNamespace(v=v, robot=extend(Robot, {"openvl"})(v.dispatch), pictures=pictures,
+                           events=events, measured=measured, table=table, host=host, scene=scene)
+
+
+def ground(v, query="block", **kwargs):
+    v.before_tool("Visual_Grounding_Tool")
+    result = v.invoke("Visual_Grounding_Tool", dict(query=query, **kwargs))
+    packet = v.after_tool(result)
+    assert packet["images"] == result["images"]
+    assert packet["binding_ids"] == result["binding_ids"]
+    assert "pred_masks" not in json.dumps(packet)
+    assert "pred_masks" not in json.dumps(result)
+    return result
+
+
+def test_three_capabilities_and_original_bindings(native):
+    v, r = native.v, native.robot
+    assert {s["function"]["name"] for s in v.tools()} == {
+        "Visual_Grounding_Tool", "Zoom_In_Tool", "Recall_Images"}
+    assert "frame_0001" in v.prompt()
+    result = ground(v, camera="cam_head")
+    binding = result["binding_ids"][0]
+    assert len(result["candidates"]) == 2
+    assert result["candidates"][0]["box_px"][0] < result["candidates"][1]["box_px"][0]
+    assert result["images"][0] == result["data"]["rendered_image"]
+    raw = r.visual_data(binding)
+    assert len(raw["data"]["pred_masks"]) == 2
+    raw["data"]["pred_masks"].clear()
+    assert len(r.visual_data(binding)["data"]["pred_masks"]) == 2
+    v.before_tool("Zoom_In_Tool")
+    zoom = v.invoke("Zoom_In_Tool", dict(binding_id=binding, candidate_number=2, padding=10))
+    packet = v.after_tool(zoom)
+    assert zoom["argument_adjustment"]["effective_padding"] == 50
+    assert zoom["images"] == packet["images"]
+    crop = zoom["images"][0]
+    assert v.frame_context(crop)["parent_image_id"] == result["source"]["image_id"]
+    assert not v.frame_context(crop)["current_camera_pixels"]
+    assert not np.array_equal(native.pictures[-1][1], native.host.snap.images["head"])
+    v.before_tool("Recall_Images")
+    recall = v.invoke("Recall_Images", dict(image_ids=[crop, "frame_0001"]))
+    assert np.array_equal(native.pictures[-1][1], native.host.snap.images["head"])
+    assert v.after_tool(recall)["images"] == [crop, "frame_0001"]
+    assert native.table.step == 0
+    assert v.summary()["trace_error_count"] == 0
+    assert json.loads((v.root / "manifest.json").read_text())["groundings"][binding]["query"] == "block"
+
+
+def test_ambiguous_text_stops_cell_selected_mask_to_native_thing(native, tmp_path):
+    v = native.v
+    kernel = Kernel(tmp_path / "work", v.dispatch, research="openvl")
+    kernel.start()
+    try:
+        v.before_tool()
+        result = kernel.run("prior=17\nrobot.measure('block')\nrobot.wait(1)")
+        assert "PerceptionChoiceRequired" in result.error
+        packet = v.after_tool(dict(error=result.error))
+        route = packet["routed_perception"][0]
+        assert route["route_status"] == "choice_required"
+        assert route["images"] == packet["images"]
+        assert not native.scene.things() and native.table.step == 0
+        # Only the native multi-view calls. No extra text segmentation to make the annotation.
+        assert len([c for c in native.scene.sam.calls if c["text"] == "block"]) == 3
+        binding = route["binding_ids"][0]
+        v.before_tool()
+        result = kernel.run(f"""
+p = visual_candidate({binding!r}, 2)
+xyz = robot.visual_project(p["source"]["image_id"], p['row'], p['col'], 0.81)
+assert xyz.status == "ok" and xyz.xyz_m == xyz["xyz_m"]
+o = robot.locate_candidate({binding!r}, 2)
+assert o.found and o.center[0] > 0
+print(prior, o.id)
+""")
+        assert not result.error and "17 1" in result.output
+        assert v.after_tool() == {}
+        assert isinstance(native.measured[-1], Thing)
+        assert native.scene.things()[0] is native.measured[-1]
+        assert not native.table.step
+        evidence = native.robot.visual_find(kind="selected_mask_geometry")[0]
+        record = native.robot.visual_context(evidence["reference"])["record"]
+        assert record["result"]["binding_id"] == binding
+        assert record["result"]["candidate_number"] == 2
+        assert v.summary()["trace_error_count"] == 0
+    finally:
+        kernel.close()
+
+
+def test_find_and_single_measure_preserve_native_types_and_mask_identity(native):
+    v, r = native.v, native.robot
+    v.before_tool()
+    masks = r.find("head", "block")
+    packet = v.after_tool()
+    assert len(masks) == 2 and packet["routed_perception"][0]["route_status"] == "explicit_mask_list"
+    v.before_tool()
+    assert isinstance(r.measure(masks[0]), Thing)
+    assert r.measure("red block").found
+    assert r.find("head", at=masks[0].centroid)
+    assert not v.after_tool()  # automatic unambiguous routes are archived only
+    assert v.summary()["automatic_grounding_calls"] == 2
+    assert native.scene.text_proposals is None
+    assert not r.measure("not-a-real-colour").found
+    archived = [e for e in native.events if e["kind"] == "openvl_automatic_perception_result"][-1]
+    assert archived["payload"]["route_status"] == "no_usable_instance"
+    assert not archived["payload"]["candidates"]
+
+
+def test_frame_epoch_history_and_caught_ambiguity(native):
+    v, r = native.v, native.robot
+    v.before_tool()
+    r.look("head")
+    r.camera("head")
+    r.camera("head")
+    with pytest.raises(CallFailed, match="PerceptionChoiceRequired"):
+        r.measure("block")
+    r.wait(1)
+    packet = v.after_tool()
+    route = packet["routed_perception"][0]
+    assert route["source"]["source_step"] == 0 and not route["source"]["current_camera_pixels"]
+    assert len(packet["visual_geometry_context"]) == 1
+    assert packet["visual_geometry_context"][0]["status"] == "historical"
+    assert not packet["visual_images"][0]["current_camera_pixels"]
+    binding = route["binding_ids"][0]
+    with pytest.raises(CallFailed, match="current original"):
+        r.locate_candidate(binding, 2)
+    with pytest.raises(CallFailed, match="current original"):
+        r.visual_candidate(binding, 1)
+    assert not r.visual_data(binding)["source"]["current_camera_pixels"]
+    action = r.visual_find(kind="action")[0]
+    context = r.visual_context(action["reference"])
+    assert context["historical"] and not context["current_target"]
+    assert context["record"]["environment_steps"] == 1
+    assert context["record"]["environment_steps_before"] == 0
+    assert r.visual_context(binding)["record"]["kind"] == "grounding"
+    assert r.visual_find(kind="exception")
+    fresh = ground(v)
+    assert fresh["source"]["current_camera_pixels"]
+    assert fresh["source"]["image_id"] != route["source"]["image_id"]
+    historic = ground(v, image_id=route["source"]["image_id"])
+    assert historic["source"]["source_step"] == 0 and not historic["source"]["current_camera_pixels"]
+    assert not r.visual_data(binding)["source"]["current_camera_pixels"]
+    assert v.summary()["trace_error_count"] == 0
+
+
+def test_projection_lineage_and_source_pixel_checks(native):
+    v, r = native.v, native.robot
+    result = ground(v)
+    source, annotation = result["source"]["image_id"], result["images"][0]
+    assert r.visual_project(annotation, 160, 273, .8)["source"]["image_id"] == source
+    zoom = v.invoke("Zoom_In_Tool", dict(image_id=source, coord_space="pixels", coords=[234, 120, 375, 240]))
+    crop = zoom["images"][0]
+    with pytest.raises(CallFailed, match="current original"):
+        r.visual_project(crop, 30, 60, .8)
+    r.look("head", grid=True)
+    assert not v.frame_context(v._delivered[-1])["current_camera_pixels"]
+    native.host.snap.images["head"][0, 0, 0] ^= 1
+    with pytest.raises(CallFailed, match="pixels differ"):
+        r.visual_project(source, 160, 273, .8)
+    with pytest.raises(CallFailed, match="pixels differ"):
+        r.visual_candidate(result["binding_ids"][0], 1)
+
+
+def test_lagged_pixels_ineligible_and_dry_run_keeps_capture(native):
+    v, r = native.v, native.robot
+    r.goto("right", (.22, -.13, .91), pitch=90, dry_run=True)
+    assert v.frame_context("frame_0001")["current_camera_pixels"]
+    native.host.snap.pictures_behind = 1
+    assert not v.frame_context("frame_0001")["current_camera_pixels"]
+    with pytest.raises(CallFailed, match="current original"):
+        r.visual_project("frame_0001", 160, 273, .8)
+
+
+def test_missing_delivery_never_claims_visual_evidence(native):
+    v, r = native.v, native.robot
+    def limit(*_):
+        raise CallFailed("RobotError", "picture limit")
+    v._attach = limit
+    for call in (lambda: r.measure("block"), lambda: r.look("head"),
+                 lambda: v.invoke("Recall_Images", dict(image_ids=["frame_0001"]))):
+        v.before_tool()
+        with pytest.raises(CallFailed, match="picture limit"):
+            call()
+        assert not v.after_tool().get("images")
+
+
+def test_failed_grounding_has_no_implicit_geometry(native, monkeypatch):
+    def bad(*_):
+        raise ValueError("invalid proposals")
+    monkeypatch.setattr(native.v, "_invoke", bad)
+    with pytest.raises(CallFailed, match="PerceptionRoutingError"):
+        native.robot.measure("block")
+    assert not native.scene.things() and native.scene.text_proposals is None
+    assert native.v.after_tool()["routed_perception"][0]["route_status"] == "grounding_error"
+
+
+@pytest.mark.parametrize("name,args", [
+    ("Recall_Images", dict(image_ids=[])),
+    ("Recall_Images", dict(image_ids=["frame_0001"] * 5)),
+    ("Visual_Grounding_Tool", dict(query="red", camera="head", image_id="frame_0001")),
+    ("Zoom_In_Tool", dict(image_id="frame_0001", coords=[0, 0, 642, 480], coord_space="pixels")),
+    ("Zoom_In_Tool", dict(image_id="frame_0001", coords=[[5, 10, 35, 100]])),
+])
+def test_validation(native, name, args):
+    with pytest.raises(ValueError):
+        native.v.invoke(name, args)
+
+
+def canonical(scores, masks):
+    from pycocotools import mask as mask_utils
+    return {"boxes": [[0, 0, m.shape[1], m.shape[0]] for m in masks],
+            "scores": list(scores), "size": list(masks[0].shape) if masks else [30, 40],
+            "masks": [mask_utils.encode(np.asfortranarray(m, dtype=np.uint8))["counts"].decode() for m in masks]}
+
+
+def distinct_masks():
+    a = np.zeros((30, 40), dtype=bool)
+    b = a.copy()
+    a[5:15, 5:15] = True
+    b[5:15, 25:35] = True
+    return a, b
+
+
+def test_same_score_distinct_masks_require_selection_and_preserve_numbers():
+    a, b = distinct_masks()
+    data = canonical([.97265625, .97265625], [a, b])
+    out = assess_ambiguity(data)
+    assert out["choice_required"] and out["competitive_candidate_numbers"] == [1, 2]
+    assert out["hypothesis_groups"] == [
+        {"representative_number": 1, "candidate_numbers": [1]},
+        {"representative_number": 2, "candidate_numbers": [2]}]
+    assert len(data["masks"]) == 2 and data["scores"] == [.97265625, .97265625]
+
+
+def test_duplicate_masks_do_not_create_false_instance_choice():
+    a, _ = distinct_masks()
+    data = canonical([.94, .95], [a, a])
+    out = assess_ambiguity(data)
+    assert not out["choice_required"]
+    assert out["hypothesis_groups"] == [{"representative_number": 2, "candidate_numbers": [2, 1]}]
+    assert len(data["masks"]) == 2  # No renumbering or data deletion.
+
+
+def test_score_margin_is_inclusive_and_configurable():
+    a, b = distinct_masks()
+    assert assess_ambiguity(canonical([.9, .8], [a, b]))["choice_required"]
+    assert not assess_ambiguity(canonical([.9, .799], [a, b]))["choice_required"]
+    assert assess_ambiguity(canonical([.9, .75], [a, b]), score_margin=.2)["choice_required"]
+
+
+def test_iou_margin_is_inclusive_and_configurable():
+    a, _ = distinct_masks()
+    b = a.copy()
+    b[5, 5:15] = False  # Exactly 90 shared pixels over 100 union pixels.
+    data = canonical([.9, .9], [a, b])
+    assert not assess_ambiguity(data)["choice_required"]
+    assert assess_ambiguity(data, duplicate_mask_iou=.91)["choice_required"]
+
+
+def test_empty_masks_mean_no_effective_candidates():
+    out = assess_ambiguity(canonical([.9], [np.zeros((30, 40), dtype=bool)]))
+    assert not out["choice_required"] and out["reason"] == "no_valid_candidates"
+    assert out["empty_candidate_numbers"] == [1]
+
+def test_missing_mask_or_score_fails_assessment_explicitly():
+    a, b = distinct_masks()
+    data = canonical([.9, .9], [a, b])
+    data["masks"] = None
+    with pytest.raises(ValueError, match="aligned"):
+        assess_ambiguity(data)
+    data = canonical([.9, .9], [a, b])
+    data["scores"] = [float("nan"), .9]
+    with pytest.raises(ValueError, match="finite"):
+        assess_ambiguity(data)
+
+
+def test_plain_look_is_current_but_overlays_and_crops_are_derived(native):
+    v, r = native.v, native.robot
+    v.before_tool()
+    r.look("head", note="original")
+    r.look("head", grid=True)
+    r.look("head", crop=(0, 0, 120, 100))
+    r.look(["head", "left_wrist"], tile=True)
+    packet = v.after_tool()
+    assert [f["current_camera_pixels"] for f in packet["visual_images"]] == [True, False, False, False]
+    assert [f["camera"] for f in packet["visual_images"]] == ["head", None, None, None]
+    assert np.array_equal(native.pictures[0][1], native.host.snap.images["head"])
+    raw = packet["images"][0]
+    binding = ground(v, image_id=raw)["binding_ids"][0]
+    assert r.visual_candidate(binding, 2)["source"]["image_id"] == raw
+
+
+def test_no_masks_no_annotation_and_no_false_choice(native):
+    v, r = native.v, native.robot
+    v.before_tool()
+    assert not r.find("head", "unknown")
+    assert not v.after_tool()
+    v.before_tool("Visual_Grounding_Tool")
+    result = v.invoke("Visual_Grounding_Tool", {"query": "unknown"})
+    packet = v.after_tool(result)
+    assert not result["images"] and not result["candidates"]
+    assert not packet.get("images") and not native.pictures
+    assert not v.choice_boundaries
+
+
+def test_optional_archiving_errors_dont_change_measurements(native, monkeypatch):
+    v, r = native.v, native.robot
+    def broken(*_):
+        raise OSError("archive not writable")
+    monkeypatch.setattr(v, "_persist", broken)
+    monkeypatch.setattr(v.history, "frame", broken)
+    result = ground(v)
+    assert r.locate_candidate(result["binding_ids"][0], 2).found
+    assert v.summary()["trace_error_count"] > 0
+    assert not native.table.step
+
+
+def test_old_candidate_cannot_be_revived_by_identical_new_frame(native):
+    v, r = native.v, native.robot
+    first = ground(v)
+    r.wait(1)
+    second = ground(v)
+    assert first["binding_ids"] != second["binding_ids"]
+    assert first["source"]["native_image_id"] == second["source"]["native_image_id"]
+    assert r.visual_candidate(second["binding_ids"][0], 1)["source"]["current_camera_pixels"]
+    with pytest.raises(CallFailed, match="current original"):
+        r.locate_candidate(first["binding_ids"][0], 1)

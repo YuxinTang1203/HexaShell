@@ -1,0 +1,261 @@
+# Adapted from PyRUA-Lean for the HexaShell worker.
+# Copyright 2026 PyRUA-Lean Contributors. Licensed under Apache-2.0.
+"""Calibrated batch operations for one versioned GAPH observation.
+
+Pixels are (row, column), world distances are metres. The caller supplies a
+freshness guard. No policy-facing output is added to the evidence store.
+"""
+
+from collections.abc import Callable
+from itertools import combinations
+
+import numpy as np
+
+from . import estimates
+from .calibration import View, triangulate_point
+
+
+def _rows(values, size):
+    array = np.asarray(values, dtype=float)
+    if array.ndim == 1 and array.size in (0, size):
+        array = array.reshape(-1, size)
+    if array.ndim != 2 or array.shape[1] != size:
+        raise ValueError(f"Expected one point or an N x {size} array")
+    return array
+
+
+def _classify(frame, rc, reason, *, require_mask=True):
+    """Keep row identity even for invalid inputs. Never clip to a valid target pixel."""
+    view, mask, robot = frame
+    # Pixel centres are integers. Use the actual nearest pixel for fractional input.
+    ij = np.floor(rc + 0.5)
+    inside = np.all((ij >= 0) & (ij < view.shape), axis=1)
+    reason[~inside & (reason == "")] = "outside_image"
+    rows, cols = ij[inside].astype(np.intp).T
+    on_target = np.zeros(len(rc), dtype=bool)
+    blocked = np.zeros(len(rc), dtype=bool)
+    on_target[inside] = mask[rows, cols]
+    blocked[inside] = robot[rows, cols]
+    reason[blocked & (reason == "")] = "robot_occluded"
+    if require_mask:
+        reason[~on_target & (reason == "")] = "outside_mask"
+    return dict(rc=rc, in_mask=on_target, robot=blocked, valid=reason == "", reason=reason)
+
+
+class GeometryWorkspace:
+    """Copied mask, camera and support data for local NumPy computations.
+
+    By default valid means in front of the camera, inside the image and
+    instance mask, outside the robot mask. For free-space hypotheses
+    require_mask=False skips only the instance test. No operation establishes contact.
+    All operations preserve input order and return arrays, even for one point.
+    """
+
+    def __init__(self, frames, center, snapshot_id, *, check_current: Callable[[], None]):
+        self._check_current = check_current
+        self.snapshot_id = snapshot_id
+        self._frames = {}
+        for name, frame in frames.items():
+            mask = np.array(frame["mask"], dtype=bool, copy=True)
+            robot = np.array(frame["robot"], dtype=bool, copy=True)
+            if mask.shape != robot.shape or mask.ndim != 2:
+                raise ValueError("mask_calibration_shape_mismatch")
+            view = View(frame["k"], frame["pose"].copy(), mask.shape)
+            self._frames[name] = view, mask, robot
+        self._pairs = self._legal_pairs(center)
+
+    def _legal_pairs(self, center):
+        """Order synchronized camera pairs by parallax. Require at least five degrees."""
+        if center is None or not np.isfinite(center).all():
+            return {}
+        pairs = []
+        for a, b in combinations(self._frames, 2):
+            views = (self._frames[a][0], self._frames[b][0])
+            rays = [np.asarray(center) - v.pos for v in views]
+            scale = np.linalg.norm(rays[0]) * np.linalg.norm(rays[1])
+            if scale <= 0 or any(v.project(center)[2] <= 0 for v in views):
+                continue
+            sin = np.linalg.norm(np.cross(*rays)) / scale
+            if sin >= np.sin(np.deg2rad(5.)):
+                pairs.append((float(sin), a, b))
+        return {f"{a}:{b}": (a, b) for _, a, b in sorted(pairs, reverse=True)}
+
+    def _frame(self, camera):
+        # Keep existing AGP names, and accept HexaShell's short names as aliases.
+        return self._frames[camera if camera in self._frames else "cam_" + camera]
+
+    @property
+    def cameras(self):
+        """Names of registered cameras with target masks in this snapshot."""
+        self._check_current()
+        return tuple(self._frames)
+
+    @property
+    def sources(self):
+        """Minimal AGP never registers inferred geometry as measured points."""
+        self._check_current()
+        return {}
+
+    # Preserve explicit failures for legacy scripts. Minimal AGP has no
+    # registered point sources and no controller for grasp-section queries.
+    def points(self, source):
+        self._check_current()
+        raise KeyError(source)
+
+    def _samples(self, points):
+        self._check_current()
+        if isinstance(points, str):
+            raise KeyError(points)
+        return points
+
+    def fit_axis(self, points):
+        """Fit a principal axis to N x 3 world points. DEGENERATE means no unique direction."""
+        return estimates.fit(self._samples(points), plane=False)
+
+    def fit_plane(self, points):
+        """Fit a plane to N x 3 world points. direction is its unit normal when status is OK."""
+        return estimates.fit(self._samples(points), plane=True)
+
+    def extent(self, points, direction):
+        """Projected min_m, max_m, span_m and projections_m along a 3-D direction."""
+        return estimates.extent(self._samples(points), direction)
+
+    def slice_points(self, points, direction, low, high):
+        """Select an inclusive quantile range [low, high] in [0, 1] and retain row indices."""
+        return estimates.slice_points(self._samples(points), direction, low, high)
+
+    def check_sections(self, hypotheses):
+        """Reserved for non-minimal profiles with an explicit grasp query."""
+        self._check_current()
+        raise ValueError("requires_grasp_query")
+
+    def search_sections(self, *, yaws=None, pitches=None, stations=None, target_region=None, limit=None):
+        """Reserved for non-minimal profiles with an explicit grasp query."""
+        self._check_current()
+        raise ValueError("requires_grasp_query")
+
+    def mask(self, camera):
+        """Copy of the associated instance mask with robot pixels removed."""
+        self._check_current()
+        _, mask, robot = self._frame(camera)
+        return mask & ~robot
+
+    def pixels(self, camera):
+        """All usable pixels of this target, as an N x 2 row,column array."""
+        return np.argwhere(self.mask(camera))
+
+    def rays(self, camera, rc, *, require_mask=True):
+        """World origin and N x 3 directions, scaled per metre of optical depth."""
+        self._check_current()
+        frame = self._frame(camera)
+        view = frame[0]
+        rc = _rows(rc, 2)
+        reason = np.where(np.isfinite(rc).all(axis=1), "", "nonfinite").astype(object)
+        result = _classify(frame, rc, reason, require_mask=require_mask)
+        valid = result["valid"]
+        direction = np.full((len(rc), 3), np.nan)
+        direction[valid] = view.rays(*rc[valid].T)
+        return dict(**result, origin=view.pos.copy(), direction=direction, grade="CALIBRATED_RAY")
+
+    @property
+    def pairs(self):
+        """Available stereo pair IDs and their ordered cameras."""
+        self._check_current()
+        return self._pairs.copy()
+
+    def triangulate(self, pair_id, rc_a, rc_b, *, require_mask=True):
+        """Test hypothesized pixel pairs, without installing a measured source.
+
+        Each row keeps its own mask, parallax and reprojection diagnostics. The
+        uncertainty is conditional on a correct match and two-pixel noise.
+        """
+        self._check_current()
+        if pair_id not in self._pairs:
+            raise ValueError("choose_a_legal_pair_id")
+        a, b = self._pairs[pair_id]
+        left, right = _rows(rc_a, 2), _rows(rc_b, 2)
+        if len(left) != len(right) or not 1 <= len(left) <= 64:
+            raise ValueError("expected_1_to_64_aligned_pixel_pairs")
+        views = [self._frames[name][0] for name in (a, b)]
+        reason = np.full(len(left), "", dtype=object)
+        for name, view, pixels in zip((a, b), views, (left, right)):
+            rejected = self.rays(name, pixels, require_mask=require_mask)["reason"]
+            rejected[(rejected == "") & ~np.all((pixels >= 0) & (pixels < view.shape), axis=1)] = "outside_image"
+            bad = (reason == "") & (rejected != "")
+            reason[bad] = rejected[bad]
+        xyz = np.full((len(left), 3), np.nan)
+        std = np.full_like(xyz, np.nan)
+        errors = np.full_like(left, np.nan)
+        angles = np.full(len(left), np.nan)
+        for i in np.flatnonzero(reason == ""):
+            fit = triangulate_point(views, [left[i], right[i]], pixel_sigma_px=2.,
+                                    min_ray_angle_deg=5., max_reprojection_px=4., max_std_m=.02)
+            diagnostics = fit.get("diagnostics", {})
+            angles[i] = diagnostics.get("ray_angle_deg", np.nan)
+            errors[i] = diagnostics.get("reprojection_error_px", np.nan)
+            std[i] = diagnostics.get("std_xyz_m", np.nan)
+            if fit["status"] == "ok":
+                xyz[i] = fit["xyz_m"]
+            else:
+                reason[i] = fit["reason"]
+        return dict(grade="CONDITIONAL_CORRESPONDENCE", xyz=xyz, valid=reason == "", reason=reason,
+                    ray_angle_deg=angles, reprojection_px=errors, conditional_std_m=std)
+
+    def on_plane(self, camera, rc, z, *, require_mask=True):
+        """Intersect selected rays with an assumed horizontal world plane at z metres.
+
+        This returns hypotheses only. The intersection must be forward along the ray,
+        including for wrist cameras looking upwards. Invalid rows keep NaN coordinates.
+        """
+        if np.ndim(z) != 0 or not np.isfinite(float(z)):
+            raise ValueError("expected_finite_plane_height_m")
+        z = float(z)
+        rays = self.rays(camera, rc, require_mask=require_mask)
+        origin, direction = rays["origin"], rays["direction"]
+        dz = direction[:, 2]
+        reason = rays["reason"]
+        parallel = np.abs(dz) < 1e-9
+        reason[rays["valid"] & parallel] = "parallel_to_plane"
+        depth = np.full(len(dz), np.nan)
+        np.divide(z - origin[2], dz, out=depth, where=rays["valid"] & ~parallel)
+        reason[depth <= 1e-9] = "behind_camera"
+        valid = reason == ""
+        depth[~valid] = np.nan
+        xyz = origin + direction * depth[:, None]
+        return dict(rc=rays["rc"], in_mask=rays["in_mask"], robot=rays["robot"],
+                    valid=valid, reason=reason, grade="CONDITIONAL_PLANE",
+                    xyz=xyz, z_m=z, depth_m=depth)
+
+    def project(self, camera, xyz, *, expected_rc=None):
+        """Project world XYZ to row,column and test target and occlusion masks.
+
+        Off-target projections retain their pixel coordinates for diagnosis.
+        With corresponding image pixels, error_px gives the per-row distance
+        including off-mask projections. A small distance cannot verify depth.
+        """
+        self._check_current()
+        result = project_rows(self._frame(camera), xyz)
+        if expected_rc is not None:
+            pixels = _rows(expected_rc, 2)
+            if pixels.shape != result["rc"].shape:
+                raise ValueError("expected_aligned_pixel_rows")
+            error = np.full(len(pixels), np.nan)
+            finite = np.isfinite(pixels).all(axis=1) & np.isfinite(result["rc"]).all(axis=1)
+            error[finite] = np.linalg.norm(result["rc"][finite] - pixels[finite], axis=1)
+            result["error_px"] = error
+        return result
+
+
+def project_rows(frame, xyz):
+    """One camera convention for policy queries and host preview diagnostics."""
+    points = _rows(xyz, 3)
+    finite = np.isfinite(points).all(axis=1)
+    reason = np.where(finite, "", "nonfinite").astype(object)
+    depth = np.full(len(points), np.nan)
+    rc = np.full((len(points), 2), np.nan)
+    row, col, optical_depth = frame[0].project(points[finite])
+    depth[finite] = optical_depth
+    reason[depth <= 1e-9] = "behind_camera"
+    forward = optical_depth > 1e-9
+    rc[depth > 1e-9] = np.column_stack((row[forward], col[forward]))
+    return dict(**_classify(frame, rc, reason), depth_m=depth, grade="CALIBRATED_PROJECTION")

@@ -121,6 +121,12 @@ class Settings:
     #: a file of cells to run instead of asking the model (see runtime/script.py); {task}, {seed} and
     #: {layout} in the path are filled in per episode
     script: str = ""
+    #: Optional research stack for RoboDojo. See docs/research_zh.md.
+    research: str = "off"
+    qwen_no_thinking: bool = False  # optional OpenAI-compatible Qwen sampling preset
+    research_max_requests: int = 0  # HTTP attempts across all roles, 0 = no additional limit
+    pos_budget_fraction: float = 0.2
+    pos_stage_s: float = 0.0  # automatic, within the shared budget
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any]) -> "Settings":
@@ -173,6 +179,7 @@ class Episode:
         self.conv: Conversation | None = None
         self.gateway: Gateway | None = None
         self.kernel: Kernel | None = None
+        self.research = None
         self.turn_pictures: list = []
         self.turns = 0
         self.cells = 0
@@ -228,10 +235,24 @@ class Episode:
                                    log=self.rec.event, ca_file=s.ca_file or None)
         else:
             raise ValueError(f"unknown api {s.api!r}: use openai or anthropic")
-        self.kernel = Kernel(self.rec.workspace, session.dispatch, cpu_s=s.cell_cpu_s, idle_s=s.cell_idle_s,
+        if s.qwen_no_thinking and not s.script:
+            if s.api != "openai":
+                raise ValueError("qwen_no_thinking requires the OpenAI-compatible API")
+            self.gateway.qwen_seed = 1700 + int(session.info.get("eval_seed") or 0)
+        from ..research import modules
+        selected = modules(s.research)
+        dispatch = session.dispatch
+        if selected:
+            from ..research.integration import Research
+            self.research = Research(self, selected)
+            dispatch = self.research.dispatch
+        self.kernel = Kernel(self.rec.workspace, dispatch, cpu_s=s.cell_cpu_s, idle_s=s.cell_idle_s,
+                             research=s.research if selected else "",
                              total_s=s.cell_total_s, proxy=session.proxy, log=self.rec.event)
         self.kernel.start()
         text, self.used = session.card(s)
+        if self.research:
+            text += "\n" + "\n".join(self.research.guides)
         text += (f"\nYou have up to {s.max_turns} replies and {s.budget_s / 60:.0f} minutes for this episode; "
                  f"{session.timing_note()}\n")
         pictures = [self._keep(self.conv.picture(image, f"{cam} at the start", pinned=True, kind=f"start_{cam}"))
@@ -274,7 +295,13 @@ class Episode:
                     return
                 continue  # the limits again: the summary took time
             try:
-                reply = self.gateway.ask(self.conv.wire(), self.tools, deadline=self.deadline,
+                messages = self.conv.wire()
+                if self.research:
+                    if not self.research.maintenance.available(1):
+                        self.end = "request_limit"
+                        return
+                    self.research.before_request(messages)
+                reply = self.gateway.ask(messages, self.tools, deadline=self.deadline,
                                          stop=lambda: self.session.over)
             except GatewayError as exc:
                 if exc.kind == "context" and self._can_compact():
@@ -282,7 +309,8 @@ class Episode:
                     if self._compact("context_refused"):
                         continue
                     return
-                self.end = {"time": "time_limit", "stopped": "episode_over"}.get(exc.kind, "gateway_error")
+                self.end = {"time": "time_limit", "stopped": "episode_over",
+                            "request_limit": "request_limit"}.get(exc.kind, "gateway_error")
                 if exc.kind in ("refused", "context", "failing"):
                     self.errors.append(str(exc))
                 return
@@ -311,7 +339,8 @@ class Episode:
             if self.turn_pictures:
                 pics = self.turn_pictures[-PICTURES_PER_TURN:]
                 skipped = len(self.turn_pictures) - len(pics)
-                intro = "Pictures from robot.look() in this turn" + (
+                source = "Pictures from this turn" if self.research else "Pictures from robot.look() in this turn"
+                intro = source + (
                     f" (the first {skipped} were left out: at most {PICTURES_PER_TURN} per turn)" if skipped else "")
                 self.conv.user(intro + ":", pics)
             self.session.pictures_shown()
@@ -338,6 +367,10 @@ class Episode:
                 raise ValueError("the arguments are not a JSON object")
         except ValueError as exc:
             return f"Could not read the arguments of {name}: {exc}. Send them as a JSON object."
+        if self.research:
+            result = self.research.answer(name, args)
+            if result is not None:
+                return result
         if name == "python":
             code = args.get("code")
             if not isinstance(code, str) or not code.strip():
@@ -473,6 +506,8 @@ class Episode:
         session = self.session
         before = session.step
         result = self.kernel.run(code)
+        if self.research:
+            self.research.cell_error = result.error
         for c in result.calls:
             self.robot_calls[c["name"]] = self.robot_calls.get(c["name"], 0) + 1
         text = result.output
@@ -504,6 +539,10 @@ class Episode:
         return self.session.over_text()
 
     def _attach(self, kind: str, image: np.ndarray, caption: str) -> None:
+        if self.research and len(self.turn_pictures) >= PICTURES_PER_TURN:
+            # Never give PoS evidence for a picture the executor did not receive.
+            from ..kernel.host import CallFailed
+            raise CallFailed("RobotError", "Picture limit for this reply reached. Request more in the next reply.")
         self.turn_pictures.append(self._keep(self.conv.picture(image, caption, kind=kind)))
 
     def _keep(self, pic):
@@ -546,6 +585,7 @@ class Episode:
             "settings": self._settings_record(), "card": self.used,
             "errors": self.session.errors + self.errors, "hexashell": __version__,
             **self.session.report(self.finish),
+            **(self.research.report() if self.research else {}),
         }
         try:
             if self.conv is not None:

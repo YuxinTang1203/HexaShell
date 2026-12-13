@@ -1,0 +1,531 @@
+# Copyright 2026 PyRUA-Lean Contributors
+# SPDX-License-Identifier: Apache-2.0
+# Adapted for the HexaShell native episode and robot feedback protocol.
+
+
+"""Evidence-linked ProgressLite integration for a single native HexaShell episode.
+
+The driver, model gateway and budget are owned by the episode. This module
+never reads a simulator, dispatches a robot call or instantiates a second loop.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from collections import deque
+from dataclasses import dataclass
+
+from .memory import _bounded_public
+from .progress import ProgressLite
+
+VISUAL_KEYS = (
+    "routed_perception",
+    "source",
+    "image_contexts",
+    "visual_images",
+    "visual_geometry_context",
+    "binding_ids",
+    "candidates",
+    "error",
+    "automatic_multiview_geometry",
+)
+
+
+@dataclass(frozen=True)
+class PublicCall:
+    index: int
+    tool: str
+    kwargs: dict
+    summary: dict
+    error: str | None
+    stateful: bool
+
+    @property
+    def ok(self):
+        return not self.error
+
+
+class Pos(ProgressLite):
+    """Register only the public action trace and pictures delivered to the policy."""
+
+    def __init__(self, task, initial_images, log, *, visual=True, options=None):
+        super().__init__(task, initial_images, log, options)
+        self.visual_enabled = visual
+        self.delivered_visual_packets = deque(maxlen=4)
+        self.directive_sequence = None
+        self.directive_epoch = None
+        self.directive_revision = None
+        self.review_feedback = None
+        self.committed_review_feedback = None
+        self.latest_feedback = None
+        self.last_audited_directive = None
+        self.recent_actions = deque(maxlen=4)
+        self.last_failure_sequence = None
+        self.committed_sequence = None
+        self.committed_epoch = None
+        self._log("composition_initialized", visual=visual, options=self.options)
+
+    def prompt(self):
+        text = (
+            super().prompt()
+            + """
+# Task progress and evidence
+Read COMPOSITE_HANDOFF with the last POS_CONTEXT, active gap, recent actions and review feedback.
+After motion an older directive is historical. Preserve unfinished task obligations. If a review
+fails, use newer public feedback, retain uncertainty and avoid repeating an action blindly.
+Optional python step={goal,phase,expected} records changes of intent. Use an achievement ID or
+task-root as goal. Describe an unresolved observation as missing, and a new approach as change.
+Moving does not verify grasping, holding does not identify the object, and release does not
+verify placement. Check actual results before dependent actions. To support a claim, show a
+current unannotated camera image with robot.look() after the last motion. A success claim needs
+independent review of every original obligation. The benchmark controls automatic termination.
+"""
+        )
+        if self.visual_enabled:
+            text += """
+Use openvl_pos_handoff to connect a decision to a delivered image. Candidate scores are hypotheses.
+Crops retain source time. Projections on a plane are conditional on its height. Verify these
+assumptions, preserve source IDs and inspect missing values before numerical calculations.
+"""
+        return text
+
+    def before_request(self, model_call):
+        if not self.pending:
+            return ""
+        revision = self.revision
+
+        # The original PoS owns scheduling, update, repair and Sentinel audit.
+        # Do not alter its call roles, prompts, payloads or failure bookkeeping.
+        def contract_call(**kwargs):
+            kwargs["prompt"] += self.response_contract(kwargs["role"])
+            if self.visual_enabled:
+                # Same delivered evidence for belief, repair and independent
+                # review. This is an input bridge, never a world-state rewrite.
+                kwargs["payload"] = {**kwargs["payload"], "openvl_pos_handoff": self.visual_handoff()}
+            return model_call(**kwargs)
+
+        attempted_evidence = list(self.pending)
+        try:
+            context = super().before_request(contract_call)
+        finally:
+            if self.revision == revision:
+                restored = [
+                    eid for eid in attempted_evidence if eid in self.evidence and eid not in self.pending
+                ]
+                self.pending = restored + self.pending
+                if restored:
+                    self._log(
+                        "fusion_uncommitted_evidence_retained",
+                        evidence_ids=restored,
+                        status=self.last_status,
+                        sequence=self.sequence,
+                        motion_epoch=self.motion_epoch,
+                        original_ids_and_source_times_unchanged=True,
+                    )
+        if self.revision > revision:
+            self.committed_sequence = self.sequence
+            self.committed_epoch = self.motion_epoch
+        return context
+
+    def response_contract(self, role):
+        """Render existing structural limits; do not normalize the returned report."""
+        schema = self.response_schema(role)
+        constraints = {}
+
+        def visit(node, path):
+            row = {
+                key: copy.deepcopy(node[key])
+                for key in ("required", "additionalProperties", "maxLength", "maxItems")
+                if key in node
+            }
+            if row:
+                constraints[path] = row
+            for name, child in node.get("properties", {}).items():
+                visit(child, path + "." + name)
+            if "items" in node:
+                visit(node["items"], path + "[]")
+
+        visit(schema, "payload")
+        return "\nCOMPOSITE_RESPONSE_CONTRACT\n" + json.dumps(
+            {
+                "role": role,
+                "constraints": constraints,
+                "combined_world_record_limit": self.options["max_records"],
+                "instruction": "Submit exactly one submit_harness_state call with one payload object. "
+                "Use every required field and no undeclared field. Keep bounded prose well below "
+                "maxLength by summarizing before submission; do not emit a long narrative in target "
+                "or directive. Preserve unresolved obligations, physical uncertainty and evidence IDs. "
+                "These are the existing schema limits, not permission to omit facts, invent evidence "
+                "or downgrade an unsupported physical claim silently. The original validator and "
+                "independent audit still decide acceptance; no host-side truncation or coercion.",
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+    def _log(self, event, **data):
+        # These are existing component diagnostics, not new observations or facts.
+        super()._log(event, **data)
+        if event == "progress_directive":
+            # A belief commit does not necessarily install a new directive.
+            self.directive_sequence = self.sequence
+            self.directive_epoch = self.motion_epoch
+            self.directive_revision = self.revision
+            self.last_audited_directive = copy.deepcopy(data.get("directive"))
+        if event in {"committed", "maintenance_degraded"}:
+            audit = data.get("audit") or {}
+            issues = (audit.get("issues") if event == "committed" else data.get("issues")) or []
+            self.review_feedback = {
+                "sequence": self.sequence,
+                "motion_epoch": self.motion_epoch,
+                "revision": self.revision,
+                "status": "committed" if event == "committed" else data.get("status"),
+                "issues": [str(x)[:800] for x in issues[:8]],
+                "omitted_issues": max(0, len(issues) - 8),
+                "verification": "Reviewer/validator diagnostics; not physical facts or a replacement belief.",
+            }
+
+            if event == "committed":
+                self.committed_review_feedback = copy.deepcopy(self.review_feedback)
+
+    def _feedback(self, result, records):
+        # Motion is already recorded by the original PoS before this method.
+        # Retain the auditor's output, but stop presenting it as the NEXT action.
+        if self.directive is not None and self.directive_epoch != self.motion_epoch:
+            self.last_audited_directive = copy.deepcopy(self.directive)
+            self.directive = None
+            self._log(
+                "directive_archived",
+                source_epoch=self.directive_epoch,
+                current_epoch=self.motion_epoch,
+                reason="new_motion_feedback",
+            )
+        feedback = super()._feedback(result, records)
+        feedback["historical_controller_directive"] = (
+            copy.deepcopy(self.last_audited_directive) if self.directive_epoch != self.motion_epoch else None
+        )
+        feedback["controller_directive_source"] = {
+            "sequence": self.directive_sequence,
+            "motion_epoch": self.directive_epoch,
+            "revision": self.directive_revision,
+            "applicable_to_current_epoch": self.directive_epoch == self.motion_epoch,
+        }
+        return feedback
+
+    def decision_context(self):
+        gap = self.belief.get("active_gap")
+        target = (
+            next((g["target"] for g in self.belief.get(gap["type"], []) if g["id"] == gap["id"]), None)
+            if gap
+            else None
+        )
+        context = {
+            "belief_revision": self.revision,
+            "observation_sequence": self.sequence,
+            "committed_sequence": self.committed_sequence,
+            "belief_updated_for_latest_feedback": self.committed_sequence == self.sequence
+            and self.last_status == "committed",
+            "belief_reference": {
+                "context": "POS_CONTEXT",
+                "revision": self.revision,
+                "world_record_counts": {k: len(v) for k, v in self.belief["world"].items()},
+                "note": "Full belief remains in original PoS context; this handoff does not repeat it or re-audit it.",
+            },
+            "maintenance_feedback": copy.deepcopy(self.review_feedback),
+            "last_committed_review": copy.deepcopy(self.committed_review_feedback),
+            "active_gap": copy.deepcopy(gap),
+            "gap_target": target,
+            "unfinished_goals": copy.deepcopy(self.belief["achievement"]),
+            "decision_critical_missing": copy.deepcopy(self.belief["epistemic"]),
+            "directive": copy.deepcopy(self.directive) if self.directive_epoch == self.motion_epoch else None,
+            "historical_directive": copy.deepcopy(self.last_audited_directive)
+            if self.directive_epoch != self.motion_epoch
+            else None,
+            "directive_source": {
+                "sequence": self.directive_sequence,
+                "motion_epoch": self.directive_epoch,
+                "revision": self.directive_revision,
+                "same_observation_sequence": self.directive_sequence == self.sequence,
+                "same_motion_epoch": self.directive_epoch == self.motion_epoch,
+                "note": "Historical advisory output when versions differ; compare newer feedback before using it.",
+            },
+            "directive_motion_epoch": self.directive_epoch,
+            "current_motion_epoch": self.motion_epoch,
+            "latest_feedback": copy.deepcopy(self.latest_feedback),
+            "recent_action_feedback": copy.deepcopy(list(self.recent_actions)),
+            "task_progress": {
+                "active": self.active,
+                "subgoals": {
+                    k: {
+                        f: copy.deepcopy(v[f])
+                        for f in ("status", "attempts", "last_phase", "current_evidence")
+                        if f in v
+                    }
+                    for k, v in self.goals.items()
+                },
+            },
+            "last_failure": copy.deepcopy(self.last_failure),
+            "last_failure_source_sequence": self.last_failure_sequence,
+            "verification": "Public feedback and fallible component outputs; no new evidence, physical inference or action gate. Historical failures are not proof of current failure.",
+        }
+
+        if self.visual_enabled:
+            context["openvl_pos_handoff"] = self.visual_handoff()
+
+        return context
+
+    def visual_handoff(self):
+        packets = []
+        for source in self.delivered_visual_packets:
+            row = copy.deepcopy(source)
+            row["registered_observation"] = row["evidence_id"] in self.evidence
+            row["same_motion_epoch"] = row["motion_epoch"] == self.motion_epoch
+            # Delivery freshness is historical metadata. A new robot action
+            # invalidates reuse; re-reading this handoff never refreshes it.
+            row["current_image_evidence_ids"] = [
+                link["pos_evidence_id"]
+                for link in row["image_links"]
+                if row["same_motion_epoch"]
+                and link["eligible_at_delivery"]
+                and link["pos_evidence_id"] in self.evidence
+                and self.evidence[link["pos_evidence_id"]].get("current_eligible", False)
+            ]
+            packets.append(row)
+        return {
+            "scope": "Delivered OpenVL metadata only; not an alternative belief or new observation.",
+            "latest_motion_epoch": self.motion_epoch,
+            "recent_packets": packets,
+            "retained_packet_limit": 4,
+            "complete_history": False,
+            "full_sources": "Registered obs/image IDs in POS_CONTEXT; omitted metadata is not absent evidence.",
+            "semantics": {
+                "candidate": "Region proposals and score gaps are hypotheses, not object identity or 3D targets. Retain alternatives until the model resolves the relevant ambiguity.",
+                "projection": "visual_project/back_project on a supplied plane is conditional on that height and camera/source frame. It does not measure object height, contact, or seating. Preserve the supplied assumptions and source IDs when reporting geometry.",
+                "calibration": "Camera metadata/calibration is not proof that image pixels were delivered or that an object was observed. Only registered delivered image IDs identify attached pixels.",
+                "freshness": "same_motion_epoch is necessary, not sufficient. Eligibility at delivery never overrides source history, image inspection, original PoS validation, or independent review.",
+                "action_result": "Arm reachability, holding and release describe different outcomes. Keep task obligations and epistemic gaps until relevant public evidence supports the claim.",
+            },
+            "coordination": "Start from the active audited gap and its evidence IDs. Use an existing OpenVL observation only for a decision-critical missing fact. If the available evidence supports an action, act and inspect its returned feedback; do not restart broad perception merely because a maintenance call failed. A conditional estimate remains conditional after audit.",
+        }
+
+    def runtime_context(self):
+        return "COMPOSITE_HANDOFF\n" + json.dumps(self.decision_context(), ensure_ascii=False, default=str)
+
+    def after_cell(self, text, records, images=(), *, error=None, visual=None, tool_name="python"):
+        """Commit feedback once. Image source.call is local to this list of calls."""
+        base = len(self.records)
+        trace = []
+        for i, r in enumerate(records):
+            params = _bounded_public(r.get("kwargs") or {})
+            trace.append(
+                PublicCall(
+                    base + i,
+                    r["name"],
+                    params,
+                    _bounded_public(r.get("summary") or {}),
+                    r.get("error"),
+                    bool(r.get("stateful")) and not params.get("dry_run", False),
+                )
+            )
+        self.records.extend(trace)
+        records = trace
+        self.sequence += 1
+        moved = any(r.stateful for r in records)
+        if moved:
+            self.motion_epoch += 1
+            for kind in ("states", "relations"):
+                for row in self.belief["world"][kind]:
+                    if row["status"] == "current":
+                        row["status"] = "uncertain"
+
+        public = {"stdout": text}
+        if error:
+            public["error"] = error
+        self.important_event |= any(r.tool == "gripper" for r in records)
+        self.schedule.manipulation_started |= any(
+            r.stateful and r.kwargs.get("opening", r.kwargs.get("grip")) in ("close", 0) for r in records
+        )
+
+        latest = max((i for i, r in enumerate(records) if r.stateful), default=-1)
+        delivered = []
+        for label, data, source in images:
+            meta = copy.deepcopy(source or {})
+            meta.pop("public_call", None)
+            call = meta.get("call")
+            if call is not None:
+                if type(call) is not int or call <= latest or call >= len(records) or not records[call].ok:
+                    meta["current_at_delivery"] = False
+                elif call >= 0:
+                    meta["public_call"] = records[call].index
+            delivered.append((label, data, meta))
+        actions = [
+            {
+                "index": getattr(r, "index", None),
+                "tool": r.tool,
+                "kwargs": r.kwargs,
+                "summary": r.summary,
+                "error": getattr(r, "error", None),
+            }
+            for r in records
+        ][-40:]
+        self.last_actions = _bounded_public(actions)
+
+        self._observe(tool_name, public, actions, delivered)
+        self._log("observation", evidence_ids=list(self.pending), motion_epoch=self.motion_epoch)
+        progress = self._feedback(error, records)
+        self.delivered_image_calls = {
+            item["capture_source"]["public_call"]
+            for item in self.evidence.values()
+            if item["type"] == "image"
+            and item["motion_epoch"] == self.motion_epoch
+            and item["current_eligible"]
+            and "public_call" in item["capture_source"]
+        }
+        progress.update(
+            metadata_warnings=self.metadata_warnings,
+            current_outcome_image_calls=sorted(self.delivered_image_calls),
+        )
+        self._log("progress_feedback", feedback=progress)
+        self.current_step = None
+        self.metadata_warnings = []
+        if self.visual_enabled:
+            self._link_visual_evidence(visual or {})
+        # Copy only outcomes already published by the original ProgressLite.
+        # Do not query the backend, inspect simulator state or manufacture gaps.
+        if isinstance(progress, dict) and progress:
+            feedback = {
+                k: copy.deepcopy(progress[k])
+                for k in (
+                    "active_subgoal",
+                    "action_outcomes",
+                    "last_failure",
+                    "recovery_guidance",
+                    "strategy_review_required",
+                    "no_observed_subgoal_progress_cells",
+                )
+                if k in progress
+            }
+            feedback.update(
+                sequence=self.sequence, motion_epoch=self.motion_epoch, evidence_id="obs-" + str(self.sequence)
+            )
+            self.latest_feedback = feedback
+            if feedback.get("action_outcomes"):
+                self.recent_actions.append(
+                    {
+                        k: copy.deepcopy(feedback[k])
+                        for k in ("sequence", "motion_epoch", "evidence_id", "action_outcomes", "last_failure")
+                    }
+                )
+            if feedback.get("last_failure"):
+                self.last_failure_sequence = self.sequence
+
+        entry = self.evidence.get("obs-" + str(self.sequence))
+        if entry:
+            payload = json.loads(entry["text"])
+            payload["task_progress"] = {
+                k: progress[k]
+                for k in ("active_subgoal", "last_failure", "strategy_review_required", "subgoals")
+            }
+            if self.review_feedback:
+                payload["component_review_feedback"] = self.review_feedback
+                payload["last_committed_review"] = self.committed_review_feedback
+            entry["text"] = json.dumps(payload, ensure_ascii=False, default=str)
+        # Keep the full event in the trace. The detailed handoff is refreshed
+        # independently for the next executor request.
+        short = {
+            key: progress[key]
+            for key in (
+                "active_subgoal",
+                "last_failure",
+                "recovery_guidance",
+                "strategy_review_required",
+                "metadata_warnings",
+                "current_outcome_image_calls",
+            )
+        }
+        return "TASK_PROGRESS\n" + json.dumps(short, ensure_ascii=False, default=str)
+
+    def _link_visual_evidence(self, visual):
+        packet = {k: copy.deepcopy(visual[k]) for k in VISUAL_KEYS if k in visual}
+        contexts = []
+        for ref in self.pending:
+            item = self.evidence[ref]
+            if item["sequence"] != self.sequence or item["type"] != "image":
+                continue
+            source = item["capture_source"]
+            if source:
+                contexts.append({"pos_evidence_id": ref, "openvl_source": source})
+        if packet or contexts:
+            eid = "obs-" + str(self.sequence)
+            # Keep small semantic links ahead of verbose metadata. Previously
+            # only a potentially truncated observation text reached PoS; the
+            # root handoff did not carry these visual/source links at all.
+            kinds = []
+            if packet.get("routed_perception"):
+                kinds.append("candidate_or_routing_feedback")
+            if packet.get("visual_geometry_context"):
+                kinds.append("calibration_with_conditional_projection")
+            if contexts:
+                kinds.append("delivered_images")
+            if packet.get("automatic_multiview_geometry"):
+                kinds.append("automatic_calibrated_surface")
+            compact = {
+                "evidence_id": eid,
+                "sequence": self.sequence,
+                "motion_epoch": self.motion_epoch,
+                "delivered_metadata_keys": list(packet),
+                "evidence_kinds": kinds,
+                "image_links": [
+                    {
+                        "pos_evidence_id": c["pos_evidence_id"],
+                        "source": copy.deepcopy(c["openvl_source"]),
+                        "eligible_at_delivery": self.evidence[c["pos_evidence_id"]].get(
+                            "current_eligible", False
+                        ),
+                    }
+                    for c in contexts
+                ],
+                "calibration_image_ids": [
+                    c.get("image_id")
+                    for c in packet.get("visual_geometry_context", [])
+                    if isinstance(c, dict) and c.get("image_id")
+                ],
+                "calibration_ids_are_not_automatically_delivered_pixels": True,
+                "automatic_geometry": [
+                    {
+                        k: copy.deepcopy(g[k])
+                        for k in (
+                            "measurement_id",
+                            "status",
+                            "reason",
+                            "source_step",
+                            "views",
+                            "accepted_matches",
+                            "matcher_inference_calls",
+                            "current_eligible",
+                            "geometry",
+                            "median_conditioning_sigma_m",
+                        )
+                        if k in g
+                    }
+                    for g in packet.get("automatic_multiview_geometry", [])[-8:]
+                ],
+            }
+            self.delivered_visual_packets.append(compact)
+            self._log("fusion_evidence_linked", **compact)
+            entry = self.evidence.get(eid)
+            bridge = {
+                "delivered_visual_results": packet,
+                "image_links": contexts,
+                "interpretation": "Candidate regions are hypotheses. Crops retain source time and local pixels; they are not world targets. Executor reflections do not update world facts.",
+            }
+            # Bound the public metadata without losing the registered evidence ID.
+            text = json.dumps(bridge, ensure_ascii=False, default=str)
+            if len(text) > 10000:
+                bridge = {"image_links": contexts, "visual_metadata_truncated": True, "details": text[:8000]}
+            if entry:
+                payload = json.loads(entry["text"])
+                payload["openvl_evidence"] = bridge
+                entry["text"] = json.dumps(payload, ensure_ascii=False, default=str)
+            self._log("visual_evidence_linked", evidence_id=eid, **bridge)

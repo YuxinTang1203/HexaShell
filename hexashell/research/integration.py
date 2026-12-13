@@ -1,0 +1,281 @@
+"""Per-episode adapters for HexaShell's RoboDojo session, model and sandbox."""
+
+from __future__ import annotations
+
+import json
+
+from ..kernel.host import CallFailed, Stop, brief
+from ..robot.host import MOTIONS
+from ..robot.results import Both, Thing
+from ..runtime.episode import _clip
+from ..vision.overlay import jpeg
+from ..xpl.session import RoboDojoSession
+from .maintenance import Maintenance
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, default=str, separators=(",", ":"))
+
+
+def _arguments(name, args, kwargs):
+    positional = {
+        "goto": ("arm", "xyz"),
+        "gripper": ("arm", "opening"),
+        "home": ("arm",),
+        "wait": ("n",),
+        "gaph_fast": ("instance_id",),
+        "gaph_agp": ("instance_id",),
+        "measure": ("target",),
+        "look": ("cams",),
+        "find": ("cam", "text"),
+    }
+    data = {**dict(zip(positional.get(name, ()), args)), **kwargs}
+    return {
+        k: v
+        if isinstance(v, (int, float, bool))
+        or (isinstance(v, str) and len(v) < 200)
+        or (isinstance(v, (tuple, list)) and len(v) <= 4 and all(isinstance(x, (int, float)) for x in v))
+        else brief((v,), {})
+        for k, v in data.items()
+        if v is not None
+    }
+
+
+def _summary(value):
+    """Public return fields only. In particular a planned path has no executed steps."""
+    if isinstance(value, Both):
+        return {"left": _summary(value.left), "right": _summary(value.right)}
+    fields = (
+        "arm",
+        "reached",
+        "blocked",
+        "dropped",
+        "lag_mm",
+        "err_mm",
+        "err_deg",
+        "at",
+        "angles",
+        "holding",
+        "opening",
+        "width_m",
+        "refused",
+        "dry_run",
+        "alternatives",
+        "found",
+        "id",
+        "center_xyz",
+        "top",
+        "grip_yaw",
+        "step",
+        "notes",
+    )
+    return {k: getattr(value, k) for k in fields if hasattr(value, k)}
+
+
+class Research:
+    """One Scene, one driver, one agent. No evaluator data enters these adapters."""
+
+    def __init__(self, ep, selected):
+        session, s = ep.session, ep.s
+        if not isinstance(session, RoboDojoSession):
+            raise ValueError("research extensions currently require a RoboDojo session")
+        if selected & {"openvl", "gaph"} and not session.perception:
+            raise RuntimeError("OpenVL and GAPH require SAM3. Check HEXASHELL_SAM3_URL and events.jsonl")
+        self.ep, self.selected = ep, selected
+        self.log = ep.rec.event
+        self.visual = self.gaph = self.pos = None
+        self.records = []
+        self.picture_sources = {}
+        self.cell_error = None
+        self.guides = []
+        host = session.host
+        host.raw_look = bool(selected & {"pos", "openvl"})
+        initial = dict(session.start_pictures())
+        if "gaph" in selected:
+            from .gaph import Gaph, GUIDE
+
+            self.gaph = Gaph(host, self.log)
+            self.guides.append(GUIDE)
+        if "openvl" in selected:
+            from .openvl import OpenVL
+
+            self.visual = OpenVL(
+                host,
+                self.log,
+                root=ep.rec.dir / "openvl_visual",
+                initial_images=initial,
+                measured=self.gaph.measured if self.gaph else None,
+            )
+            self.guides.append(
+                self.visual.prompt()
+                + "\nUse robot.measure(target, cams='auto') or robot.measure(target, cams=['head']). "
+                "Camera-first syntax belongs to robot.find(cam, text)."
+            )
+            ep.tools = [*ep.tools, *self.visual.tools()]
+        if "pos" in selected:
+            from .pos import Pos
+
+            self.pos = Pos(
+                session.instruction or "",
+                {k: jpeg(v, s.jpeg_quality) for k, v in initial.items()},
+                self.log,
+                visual=self.visual is not None,
+            )
+            ep.tools = self.pos.tools(ep.tools)
+            self.guides.append(self.pos.prompt())
+            if session.host.snap.pictures_behind:
+                for entry in self.pos.evidence.values():
+                    if entry["type"] == "image":
+                        entry.update(current_eligible=False, timing="lagged initial frame")
+                        entry["capture_source"]["current_at_delivery"] = False
+        self.maintenance = Maintenance(ep, self.pos)
+        self.log(dict(kind="research_initialized", modules=sorted(selected), motion=s.motion))
+
+    def before_request(self, messages):
+        if self.pos:
+            self.maintenance.run()
+            # Replace the current view instead of accumulating full belief snapshots in history.
+            context = "POS_CONTEXT\n" + _json(self.pos.context()) + "\n" + self.pos.runtime_context()
+            messages.append({"role": "user", "content": context})
+            self.log(dict(kind="research_context", turn=self.ep.turns + 1, context=context))
+
+    def dispatch(self, name, args, kwargs):
+        session = self.ep.session
+        if session.over:
+            raise Stop(session.over_text())
+        if self.gaph and name == "gaph_check":
+            return self.gaph.dispatch(name, args, kwargs)
+        before = session.step
+        first = len(self.ep.turn_pictures)
+        record = dict(name=name, kwargs=_arguments(name, args, kwargs), summary={}, error=None)
+        try:
+            if self.gaph and name.startswith("gaph_"):
+                value = self.gaph.dispatch(name, args, kwargs)
+                record["summary"] = (
+                    {"snapshot_id": value["snapshot_id"], "cameras": list(value["frames"])}
+                    if name == "gaph_agp"
+                    else {"suggestion": value, "checked": False}
+                )
+                return value
+            if self.visual:
+                value = self.visual.dispatch(name, args, kwargs)
+            else:
+                value = session.dispatch(name, args, kwargs)
+            if self.gaph and isinstance(value, Thing):
+                self.gaph.measured(value)
+            record["summary"] = _summary(value)
+            return value
+        except CallFailed as exc:
+            record["error"] = f"{exc.kind}: {exc.text}"[:1000]
+            raise
+        except Exception as exc:
+            record["error"] = type(exc).__name__
+            raise
+        finally:
+            # Actual step deltas distinguish a blocked partial motion from a rejected preview.
+            delta = session.step - before if before is not None and session.step is not None else None
+            record["stateful"] = (
+                bool(delta) if delta is not None else name in MOTIONS and not kwargs.get("dry_run")
+            )
+            record["summary"]["steps_used"] = delta
+            for pic in self.ep.turn_pictures[first:]:
+                raw = (
+                    name == "look"
+                    and not session.host.snap.pictures_behind
+                    and not any(kwargs.get(k) for k in ("grid", "marks", "masks", "tile", "zoom", "crop"))
+                )
+                self.picture_sources[pic.number] = dict(call=len(self.records), current_at_delivery=raw)
+            self.records.append(record)
+
+    def answer(self, name, args):
+        """Return None to keep the native finish or unknown-tool handling."""
+        if name == "finish":
+            if self.pos:
+                try:
+                    immediate = self.pos.request_finish(args)
+                except ValueError as exc:
+                    return str(exc)
+                if not immediate:
+                    if not self.maintenance.run(final=True):
+                        self.pos.cancel_finish()
+                    if not self.pos.approved:
+                        return "Completion unconfirmed. Continue from current evidence. " + _json(
+                            self.pos.last_completion
+                        )
+            return None
+        if name != "python" and not (self.visual and name in self.visual.native_names):
+            return None
+        if name == "python" and (not isinstance(args.get("code"), str) or not args["code"].strip()):
+            return "python needs nonempty code."
+        self.records.clear()
+        self.picture_sources.clear()
+        self.cell_error = None
+        first = len(self.ep.turn_pictures)
+        if self.visual:
+            self.visual.before_tool(name, args)
+        if self.pos and name == "python":
+            self.pos.begin_cell(args.get("step"))
+        if name == "python":
+            text = self.ep._cell(args["code"])
+            output = {"stdout": text, "error": self.cell_error}
+        else:
+            try:
+                output = self.visual.invoke(name, args)
+            except (ValueError, TypeError, KeyError, CallFailed) as exc:
+                self.cell_error = str(exc)[:1000]
+                output = {"error": self.cell_error}
+            text = _json(output)
+        packet = self.visual.after_tool(output) if self.visual else {}
+        if packet:
+            extra = {k: v for k, v in packet.items() if k not in output}
+            if extra:
+                text += "\nOPENVL\n" + _json(extra)
+        if self.pos:
+            delivered = []
+            aliases = packet.get("images", [])
+            for i, pic in enumerate(self.ep.turn_pictures[first:]):
+                source = self.picture_sources.get(pic.number, {}).copy()
+                if self.visual and i < len(aliases):
+                    alias = aliases[i]
+                    ctx = self.visual.frame_context(alias)
+                    eligible = source.get("current_at_delivery", True)
+                    source.update(ctx, image_id=alias)
+                    if not eligible:
+                        source["current_at_delivery"] = False
+                    if not ctx.get("current_camera_pixels") or ctx.get("pictures_behind", 0):
+                        source["current_at_delivery"] = False
+                delivered.append((pic.caption, pic.data, source))
+            progress = self.pos.after_cell(
+                _clip(text),
+                self.records,
+                images=delivered,
+                error=self.cell_error,
+                visual=packet,
+                tool_name=name,
+            )
+            text = _clip(text) + "\n" + progress
+        self.log(
+            dict(
+                kind="research_tool",
+                turn=self.ep.turns,
+                name=name,
+                error=self.cell_error,
+                images=len(self.ep.turn_pictures) - first,
+                packet=packet,
+            )
+        )
+        return _clip(text)
+
+    def report(self):
+        result = dict(modules=sorted(self.selected), **self.maintenance.report())
+        if self.visual:
+            result["openvl"] = self.visual.summary()
+        if self.pos:
+            result["pos"] = dict(
+                revision=self.pos.revision,
+                sequence=self.pos.sequence,
+                motion_epoch=self.pos.motion_epoch,
+                status=self.pos.last_status,
+                completion=self.pos.last_completion,
+            )
+        return {"research": result}

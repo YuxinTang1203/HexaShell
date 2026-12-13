@@ -157,3 +157,7 @@ franka_description, by Franka Robotics (Apache License 2.0)
 
 SAM3 (Meta) runs as a separate local service (services/sam3_server.py); its code and weights are
 not part of this repository.
+
+The optional hexashell/research package includes adapted PoS, OpenVL integration
+and minimal GAPH code from the PyRUA-Lean perception transfer study. See
+hexashell/research/NOTICE and hexashell/research/LICENSE for attribution.

@@ -1,0 +1,8 @@
+# Add to the HexaShell policy environment for OpenVL (including research=full).
+openvlharness @ git+https://github.com/uclanlp/OpenVLHarness.git@abd465d1b7271b024d94ff0f0ce8ee7c4242a79a
+pycocotools>=2.0.7
+jsonschema>=4
+# XPolicyLab RoboDojo websocket policy server
+h5py>=3.8
+msgpack-numpy>=0.4.8
+pydantic>=2.5

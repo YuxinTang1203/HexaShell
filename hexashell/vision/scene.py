@@ -351,6 +351,8 @@ class _Record:
 
 
 class Scene:
+    #: Optional observer of the exact SAM results used for native text queries.
+    text_proposals = None
     #: SAM3's words for the bare table top (see TABLE_WORDS)
     table_words = TABLE_WORDS
     #: the camera that sees the whole table, and the order measurements try the cameras in (a robot with
@@ -557,6 +559,8 @@ class Scene:
         view = self.view(cam)
         found = self.segment(view, **prompt)
         if "text" in prompt:
+            if self.text_proposals is not None:
+                self.text_proposals("find", prompt["text"], view, found)
             found = [s for s in found if s.score >= TEXT_MIN_SCORE]
         kept: list = []
         for seg in sorted(found, key=lambda s: -s.score):
@@ -686,6 +690,8 @@ class Scene:
         instances = {v.cam: self._instances(v, answers[v.cam]) for v in present}
         cams = [v.cam for v in present if instances[v.cam]]
         if not cams:
+            if me is None and self.text_proposals is not None:
+                self.text_proposals("missing", text, present[0], answers[present[0].cam])
             candidates = []
             for v in present:
                 for seg in sorted(answers[v.cam], key=lambda s: -s.score)[:2]:
@@ -702,6 +708,8 @@ class Scene:
         # the head sees the whole table: start there when it shows the object
         cam = cams[0] if cams[0] == self.head else max(cams, key=lambda c: instances[c][0][1])
         view = views[cam]
+        if me is None and self.text_proposals is not None:
+            self.text_proposals("measure", text, view, answers[cam])
         masks = [self.register(view, m, text, s, {"text": text}) for m, s in instances[cam]]
         pick = 0
         if near is not None:

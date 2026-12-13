@@ -20,8 +20,12 @@ policy_name="$(basename "${here}")"
 
 echo "[HexaShell server] task=${task_name} seed=${seed} port=${policy_server_port}"
 
-source "$(conda info --base)/etc/profile.d/conda.sh"
-conda activate "${policy_conda_env}"
+if [[ -f "${policy_conda_env}/pyvenv.cfg" ]]; then
+    source "${policy_conda_env}/bin/activate"
+else
+    source "$(conda info --base)/etc/profile.d/conda.sh"
+    conda activate "${policy_conda_env}"
+fi
 
 # the policy itself needs no GPU (SAM3 is a shared service); the variable only keeps libraries
 # that look for one on the GPU this run was given

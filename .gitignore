@@ -14,3 +14,5 @@ __pycache__/
 .pytest_cache/
 # leftovers of in-place script edits (scripts/*.new is written, then moved over the script)
 *.new
+MUJOCO_LOG.TXT
+.ruff_cache/

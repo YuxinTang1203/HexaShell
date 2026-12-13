@@ -101,6 +101,10 @@ def read_usage(usage: dict[str, Any] | None) -> dict[str, int]:
 
 
 class Gateway:
+    # Optional episode-wide admission hook. It also sees retries and compaction requests.
+    before_attempt: Callable[[], None] | None = None
+    qwen_seed: int | None = None
+
     #: how a streamed answer is put back together (AnthropicGateway reads other events)
     pieces: Callable[[], Any] = None  # set below, after _Pieces
 
@@ -138,6 +142,9 @@ class Gateway:
             body["max_tokens"] = self.max_tokens
         if self.reasoning_effort:
             body["reasoning_effort"] = self.reasoning_effort
+        if self.qwen_seed is not None:
+            body.update(seed=self.qwen_seed, temperature=0, enable_thinking=False,
+                        chat_template_kwargs={"enable_thinking": False})
         if self.stream:
             body.update(stream=True, stream_options={"include_usage": True})
         return body
@@ -165,6 +172,8 @@ class Gateway:
                 raise GatewayError("out of time before the model answered", "time")
             attempts += 1
             t0 = time.monotonic()
+            if self.before_attempt is not None:
+                self.before_attempt()
             status, data, problem = self._post(payload, min(self.request_timeout_s, left))
             took = time.monotonic() - t0
             event = {"kind": "request", "attempt": attempts, "status": status, "seconds": round(took, 2),

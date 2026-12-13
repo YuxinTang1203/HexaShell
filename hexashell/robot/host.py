@@ -51,6 +51,7 @@ class RobotHost:
                  attach: Callable[[str, np.ndarray, str], None] | None = None,
                  on_step: Callable[[int, dict, dict], None] | None = None, speed=None, rig: Rig = ROBODOJO,
                  two_hands: bool = False):
+        self.raw_look = False  # registered camera evidence must not include the overlay title
         self.bridge = bridge
         #: robot.both and the driver's keeper stop (the setting two_hands); off by default
         self.two_hands = two_hands
@@ -323,8 +324,12 @@ class RobotHost:
                 continue
             outlines = self._outlines(masks, cam)
             camera = cams_now[cam]
-            img, more = overlay.render(image, cam=cam, grid=bool(grid), marks=marks, outlines=outlines, crop=crop,
-                                       zoom=zoom, project=lambda p, c=camera: c.pixel(point_of(p)))
+            if (self.raw_look and not grid and marks is None and masks is None and crop is None
+                    and zoom is None and not tile):
+                img, more = image, []
+            else:
+                img, more = overlay.render(image, cam=cam, grid=bool(grid), marks=marks, outlines=outlines, crop=crop,
+                                           zoom=zoom, project=lambda p, c=camera: c.pixel(point_of(p)))
             rendered.append((cam, img))
             notes += more
         if not rendered:

@@ -96,7 +96,7 @@ def _help(obj=None):
 
 class Worker:
     def __init__(self, conn: Connection, workspace: Path, cpu_s: float, note: str = "",
-                 proxy: str = "hexashell.robot.proxy"):
+                 proxy: str = "hexashell.robot.proxy", *, robot_type=None):
         self.conn = conn
         self.note = note
         self.workspace = workspace
@@ -110,11 +110,17 @@ class Worker:
 
         import numpy as np
 
-        robot = importlib.import_module(proxy).Robot(self._rpc)
+        robot = (robot_type or importlib.import_module(proxy).Robot)(self._rpc)
         self.ns = {"__name__": "__cell__", "__builtins__": cell_builtins(workspace)}
         self.ns["__builtins__"]["help"] = _help
         self.ns.update(robot=robot, np=np, math=math, RobotError=RobotError, NotExecuted=NotExecuted,
                        Blocked=Blocked, Dropped=Dropped, NotFound=NotFound)
+
+        if robot_type is not None:
+            for name in ("visual_project", "visual_data", "visual_candidate", "locate_candidate",
+                         "visual_find", "visual_context"):
+                if callable(getattr(robot, name, None)):
+                    self.ns[name] = getattr(robot, name)
 
     # -- robot calls -----------------------------------------------------------------------------
     def _rpc(self, name, args, kwargs):
@@ -253,13 +259,19 @@ def main(argv: list[str]) -> None:
     from ..robot import proxy as _proxy, results  # noqa: F401
     importlib.import_module(proxy)  # the benchmark's robot, and the result types it returns
 
+    robot_type = None
+    if len(argv) > 5 and argv[5]:
+        from ..research import modules
+        from ..research.proxy import extend
+        robot_type = extend(importlib.import_module(proxy).Robot, modules(argv[5]))
+
     resource.setrlimit(resource.RLIMIT_FSIZE, (256 << 20, 256 << 20))
     resource.setrlimit(resource.RLIMIT_AS, (MEMORY_CAP, MEMORY_CAP))
     resource.setrlimit(resource.RLIMIT_NPROC, (resource.getrlimit(resource.RLIMIT_NPROC)[0],) * 2)
     read_only = sorted({sys.prefix, sys.base_prefix, sys.exec_prefix, str(root / "hexashell"),
                         "/usr", "/lib", "/lib64", "/etc", "/dev/null", "/dev/urandom"})
     note = landlock(read_only, [str(workspace)]) + "; " + seccomp_lockdown()
-    Worker(conn, workspace, cpu_s, note, proxy).serve()
+    Worker(conn, workspace, cpu_s, note, proxy, robot_type=robot_type).serve()
 
 
 if __name__ == "__main__":

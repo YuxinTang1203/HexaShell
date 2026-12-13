@@ -64,7 +64,7 @@ Dispatch = Callable[[str, tuple, dict], Any]
 
 class Kernel:
     def __init__(self, workspace: Path, dispatch: Dispatch, *, cpu_s: float = 120.0, idle_s: float = 150.0,
-                 total_s: float = 1800.0, python: str | None = None, proxy: str = DEFAULT_PROXY,
+                 total_s: float = 1800.0, python: str | None = None, proxy: str = DEFAULT_PROXY, research: str = "",
                  log: Callable[[dict], None] | None = None):
         self.workspace = Path(workspace).resolve()
         self.dispatch = dispatch
@@ -75,6 +75,7 @@ class Kernel:
         if not (proxy.startswith("hexashell.") and all(part.isidentifier() for part in proxy.split("."))):
             raise ValueError(f"the robot proxy must be a module of the hexashell package, not {proxy!r}")
         self.proxy = proxy
+        self.research = research
         self.log = log or (lambda event: None)
         self.proc: subprocess.Popen | None = None
         self.conn: Connection | None = None
@@ -98,7 +99,7 @@ class Kernel:
         }
         self.proc = subprocess.Popen(
             [self.python, "-I", "-B", "-c", BOOT, str(theirs.fileno()), str(self.workspace), str(ROOT),
-             str(self.cpu_s), self.proxy],
+             str(self.cpu_s), self.proxy, self.research],
             pass_fds=(theirs.fileno(),), env=env, cwd=str(self.workspace), stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=open(self.workspace.parent / "worker.err", "ab"),
             start_new_session=True)
