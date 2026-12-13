@@ -125,6 +125,7 @@ class Settings:
     research: str = "off"
     qwen_no_thinking: bool = False  # optional OpenAI-compatible Qwen sampling preset
     research_max_requests: int = 0  # HTTP attempts across all roles, 0 = no additional limit
+    pos_adaptive: bool = True  # local tracking first, model review on demand
     pos_budget_fraction: float = 0.2
     pos_stage_s: float = 0.0  # automatic, within the shared budget
 

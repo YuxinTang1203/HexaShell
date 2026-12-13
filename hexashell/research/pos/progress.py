@@ -254,6 +254,10 @@ class ProgressLite(BeliefMemory):
                     if action.get("tool") in (
                         "measure",
                         "locate_candidate",
+                        "openvl_locate_candidate",
+                        "openvl_visual_project",
+                        "gaph_fast",
+                        "gaph_agp",
                         "to_world",
                         "visual_project",
                         "gaph_fast_grasp",
@@ -706,13 +710,13 @@ class ProgressLite(BeliefMemory):
         self.after_cell(args["summary"], [], tool_name="completion_request")
         return False
 
-    def cancel_finish(self):
+    def cancel_finish(self, reason="No remaining budget for whole-task review."):
         self.finish_requested = False
         self.completion_approved = None
         self.last_completion = {
             "status": "unknown",
             "evidence": [],
-            "reason": "No remaining budget for whole-task review.",
+            "reason": reason,
         }
         self._log("progress_completion_audit", approved=False, completion=self.last_completion)
 

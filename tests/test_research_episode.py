@@ -135,7 +135,7 @@ robot.look("head")
         submit(final_review("obs-3-image-0")),
         [fakes.finish_call("stuck")],
     ]
-    result, asked, events, cells = run(replies, two_hands=True)
+    result, asked, events, cells = run(replies, two_hands=True, pos_adaptive=False)
     assert result["end"] == "finish" and result["finish"]["status"] == "success", result
     assert not result["success"]  # the synthetic evaluator is independent of the PoS audit
     stats = result["research"]
@@ -233,7 +233,7 @@ def test_maintenance_repair_cannot_execute_a_robot_call(run):
             [fakes.finish_call()],
         ],
         "pos",
-        research_max_requests=4,
+        research_max_requests=4, pos_adaptive=False,
     )
     assert result["research"]["pos"]["revision"] == 1 and result["step"] == 0
     assert [e["role"] for e in events if e["kind"] == "pos_response"] == [
@@ -312,3 +312,140 @@ def test_sampling_is_opt_in():
         assert not body["enable_thinking"] and not body["chat_template_kwargs"]["enable_thinking"]
     finally:
         client.close()
+
+
+def test_adaptive_tracks_easy_episode_without_extra_requests(run):
+    result, asked, _, _ = run(
+        [[fakes.python_call("robot.wait(1); robot.look('head')")], [fakes.finish_call()]],
+        "pos", research_max_requests=32,
+    )
+    report = result["research"]
+    assert report["maintenance_calls"] == 0 and report["http_attempts"] == 2
+    assert report["pos"]["sequence"] == report["pos"]["motion_epoch"] == 1
+    assert "local_tracking" in str(asked[0][1])
+    assert "latest_motion" in str(asked[1][1]) and "POS_CONTEXT" in str(asked[1][1])
+
+
+def test_adaptive_stall_runs_audited_checkpoint_then_resumes(run):
+    result, asked, events, _ = run(
+        [[fakes.python_call("print(robot.state())")] for _ in range(6)]
+        + [submit(candidate()), submit(audit()), [fakes.finish_call()]],
+        "pos", research_max_requests=32,
+    )
+    stats = result["research"]
+    assert stats["maintenance_calls"] == 2 and stats["pos"]["revision"] == 1
+    assert stats["proactive_attempts"] == 2 and stats["proactive_limit"] == 4
+    assert [e["event"] for e in events if e["kind"] == "pos_schedule" and e["admitted"]] == ["observation_stall"]
+    assert asked[6][0] == asked[7][0] == ["submit_harness_state"]
+    assert "Pick the block" in str(asked[-1][1])
+
+
+def test_adaptive_success_requires_current_image_and_independent_audit(run):
+    result, asked, events, _ = run(
+        [[fakes.python_call("robot.wait(1)")], [fakes.finish_call("success")],
+         [fakes.python_call("robot.look('head')")], [fakes.finish_call("success")],
+         submit(candidate("obs-3-image-0")), submit(final_review("obs-3-image-0"))],
+        "pos", research_max_requests=6,
+    )
+    assert "current raw camera" in str(asked[2][1])
+    assert result["finish"]["status"] == "success"
+    assert result["research"]["proactive_attempts"] == 0
+    assert result["research"]["maintenance_calls"] == 2
+    assert [e["approved"] for e in events if e["kind"] == "progress_completion_audit"] == [False, True]
+
+
+def test_proactive_retry_reserves_audit_and_execution():
+    from types import SimpleNamespace
+    from hexashell.runtime.llm import GatewayError
+
+    s = episode.Settings(research_max_requests=32, pos_adaptive=True)
+    ep = SimpleNamespace(rec=SimpleNamespace(event=lambda _: None), tokens={}, s=s,
+                         gateway=SimpleNamespace())
+    m = Maintenance(ep, True)
+    m.proactive, m.follow, m.reserve = True, 1, 4
+    for _ in range(3):
+        m.admit()
+    with pytest.raises(GatewayError):
+        m.admit()
+    m.follow, m.reserve = 0, 3
+    m.admit()
+    with pytest.raises(GatewayError):
+        m.admit()
+    m.proactive, m.reserve = False, 0
+    m.admit()
+    assert m.proactive_attempts == 4 and m.attempts == 5
+
+
+def test_compact_review_preserves_provenance_and_partial_excerpts():
+    from hexashell.research.maintenance import compact_evidence
+
+    body = {"actions": [{"tool": "measure", "summary": {"warning": "occluded"}}]}
+    payload = {
+        "available_evidence": [{"id": name} for name in ["new", "old", "other"]],
+        "new_evidence": [{"type": "tool", "id": "new", "text": json.dumps(body), "motion_epoch": 3}],
+        "referenced_evidence": [{"type": "tool", "id": "old", "text": '{"actions":', "text_complete": False}],
+        "eligible_current_evidence": ["new"],
+    }
+    copy = compact_evidence(payload)
+    assert copy["available_evidence"] == [{"id": "other"}]
+    assert copy["new_evidence"][0]["text"] == body
+    assert copy["new_evidence"][0]["motion_epoch"] == 3
+    assert copy["referenced_evidence"] == payload["referenced_evidence"]
+    assert copy["eligible_current_evidence"] == ["new"]
+    assert isinstance(payload["new_evidence"][0]["text"], str)
+
+
+def test_adaptive_trigger_uses_real_feedback_not_negative_previews():
+    from types import SimpleNamespace
+    from hexashell.research.pos import Pos
+
+    pos = Pos("Pick and place", {}, lambda _: None, adaptive=True)
+    s = episode.Settings(research_max_requests=32)
+    ep = SimpleNamespace(rec=SimpleNamespace(event=lambda _: None), tokens={}, s=s,
+                         gateway=SimpleNamespace(), turns=0)
+    m = Maintenance(ep, pos)
+    assert not m._trigger()
+    for _ in range(2):
+        pos.begin_cell()
+        pos.after_cell("preview", [{"name": "goto", "kwargs": {"dry_run": True},
+                                    "summary": {"reached": False}}])
+        ep.turns += 1
+    assert not m._trigger()
+    pos.begin_cell()
+    pos.after_cell("rejected", [{"name": "goto", "error": "NotExecuted: unreachable"}])
+    ep.turns += 1
+    assert m._trigger() == "repeated_failure"
+    pos.begin_cell()
+    pos.after_cell("empty", [{"name": "gripper", "kwargs": {"opening": "close"}, "stateful": True,
+                              "summary": {"holding": False, "steps_used": 2}}])
+    ep.turns += 1
+    assert m._trigger() == "empty_grasp"
+    pos.begin_cell()
+    pos.after_cell("lost", [{"name": "goto", "error": "Dropped: lost grip", "stateful": True,
+                             "summary": {"steps_used": 2}}])
+    ep.turns += 1
+    assert m._trigger() == "dropped"
+
+
+def test_adaptive_interval_uses_executor_turns(run):
+    # Several robot calls per reply must still count as a single executor turn.
+    replies = [[fakes.python_call("robot.wait(1); robot.state()")] for _ in range(12)]
+    replies += [submit(candidate()), submit(audit()), [fakes.finish_call()]]
+    result, _, events, _ = run(replies, "pos", research_max_requests=32)
+    admitted = [e for e in events if e["kind"] == "pos_schedule" and e["admitted"]]
+    assert [e["event"] for e in admitted] == ["long_interval"]
+    assert sum(e["kind"] == "reply" for e in events[:events.index(admitted[0])]) == 12
+    assert result["research"]["proactive_attempts"] == 2
+
+
+def test_small_budget_skips_routine_review_but_can_finish(run):
+    replies = [[fakes.python_call("print(robot.state())")] for _ in range(6)]
+    replies += [[fakes.finish_call("success")], submit(candidate()), submit(final_review("obs-0-image-0"))]
+    result, _, events, _ = run(replies, "pos", research_max_requests=9)
+    assert result["finish"]["status"] == "success"
+    stats = result["research"]
+    assert stats["proactive_attempts"] == stats["proactive_limit"] == 0
+    assert stats["http_attempts"] == 9 and stats["maintenance_calls"] == 2
+    schedules = [e for e in events if e["kind"] == "pos_schedule"]
+    assert any(e["event"] == "observation_stall" and not e["admitted"] for e in schedules)
+    assert [e["event"] for e in schedules if e["admitted"]] == ["completion_request"]

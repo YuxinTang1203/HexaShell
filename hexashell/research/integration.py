@@ -125,6 +125,7 @@ class Research:
                 {k: jpeg(v, s.jpeg_quality) for k, v in initial.items()},
                 self.log,
                 visual=self.visual is not None,
+                adaptive=s.pos_adaptive,
             )
             ep.tools = self.pos.tools(ep.tools)
             self.guides.append(self.pos.prompt())
@@ -152,7 +153,7 @@ class Research:
         if self.pos:
             self.maintenance.run()
             # Replace the current view instead of accumulating full belief snapshots in history.
-            state = dict(self.pos.context())
+            state = self.pos.executor_state()
             if hints:
                 state["grasp_guidance"] = hints
             if self.maintenance.limit:
@@ -237,7 +238,9 @@ class Research:
                 except ValueError as exc:
                     return str(exc)
                 if not immediate:
-                    if not self.maintenance.run(final=True):
+                    if self.pos.adaptive and not self.pos.has_current_image():
+                        self.pos.cancel_finish("Show a current raw camera view with robot.look() after motion.")
+                    elif not self.maintenance.run(final=True):
                         self.pos.cancel_finish()
                     if not self.pos.approved:
                         return "Completion unconfirmed. Continue from current evidence. " + _json(

@@ -473,3 +473,49 @@ def test_native_remeasurement_invalidates_binding_even_without_a_new_source(pos)
     view = handoff(pos)
     assert not view["latest_measurement"]["current_eligible"]
     assert "center_xyz" not in view["latest_measurement"]
+
+
+def test_adaptive_retries_only_malformed_review_and_preserves_independence(pos):
+    pos.adaptive = True
+    script = Script(candidate(), {"invalid_state_report": "bad format"}, audit())
+    pos.before_request(script)
+    assert [c["role"] for c in script.calls] == ["pos_belief", "pos_sentinel", "pos_sentinel"]
+    assert script.calls[1]["payload"]["candidate"] == script.calls[2]["payload"]["candidate"]
+    assert pos.revision == 1
+    pos.after_cell("another action", [])
+    script = Script(candidate(), audit(False), candidate(), audit(False))
+    pos.before_request(script)
+    assert [c["role"] for c in script.calls] == ["pos_belief", "pos_sentinel", "pos_repair", "pos_sentinel"]
+    assert pos.revision == 1 and pos.pending
+
+
+@pytest.mark.parametrize("operation", ["openvl_locate_candidate", "openvl_visual_project", "gaph_fast", "gaph_agp"])
+def test_native_geometry_not_completion_proof(pos, operation):
+    pos.after_cell("estimated pose", [{"name": operation, "summary": {"center_xyz": [1, 2, 3]}}])
+    pos.request_finish({"status": "success", "summary": "done"})
+    script = Script(candidate(), final_review("obs-0-image-0"))
+    pos.before_request(script)
+    for request in script.calls:
+        evidence = next(item for item in request["payload"]["new_evidence"] if item["id"] == "obs-1")
+        assert "estimated pose" not in evidence["text"] and "center_xyz" not in evidence["text"]
+        assert "completion_scope" in evidence
+
+
+def test_nested_world_keeps_all_fields_and_still_needs_audit(pos):
+    from hexashell.research.maintenance import unpack_world
+
+    data = candidate()
+    inner = {**data["world"], **{k: v for k, v in data.items() if k != "world"}}
+    raw = {"world": inner}
+    assert unpack_world(raw) == data and list(raw) == ["world"]
+    for wrong in ({"world": {**inner, "extra": 1}}, {**raw, "active_gap": None}, {"world": {}}):
+        assert unpack_world(wrong) is wrong
+    invalid = copy.deepcopy(raw)
+    invalid["world"]["states"][0]["evidence"] = ["missing-obs"]
+    pos.adaptive = True
+    pos.before_request(Script(unpack_world(invalid), None))
+    assert pos.revision == 0 and pos.pending
+    pos.before_request(Script(unpack_world(raw), audit(False), None))
+    assert pos.revision == 0 and pos.pending
+    pos.before_request(Script(unpack_world(raw), audit()))
+    assert pos.revision == 1 and not pos.pending

@@ -50,8 +50,9 @@ class PublicCall:
 class Pos(ProgressLite):
     """Register only the public action trace and pictures delivered to the policy."""
 
-    def __init__(self, task, initial_images, log, *, visual=True, options=None):
+    def __init__(self, task, initial_images, log, *, visual=True, options=None, adaptive=False):
         super().__init__(task, initial_images, log, options)
+        self.adaptive = adaptive
         self.visual_enabled = visual
         self.delivered_visual_packets = deque(maxlen=4)
         self.directive_sequence = None
@@ -96,17 +97,47 @@ Use openvl_pos_handoff to connect a decision to a delivered image. Candidate sco
 Crops retain source time. Projections on a plane are conditional on its height. Verify these
 assumptions, preserve source IDs and inspect missing values before numerical calculations.
 """
+        if self.adaptive:
+            text += """
+Local progress and evidence update after each tool. Start from the task and images.
+Use task-root until a reviewed subgoal is available. An independent review may run
+after failures or stalled progress. Do not wait for it. Use fresh action feedback.
+"""
         return text
+
+    def has_current_image(self):
+        return any(
+            item["type"] == "image" and item["motion_epoch"] == self.motion_epoch
+            and item.get("current_eligible") and ref in self.image_bytes
+            for ref, item in self.evidence.items()
+        )
+
+    def executor_state(self):
+        state = self.context()
+        if self.adaptive:
+            # The full delivery ledger is for the reviewer. Its IDs alone do
+            # not establish a fact, and grow with every observation.
+            state.pop("evidence_review", None)
+            if not self.revision and self.last_status == "uninitialized":
+                state["status"] = "local_tracking"
+        return state
 
     def before_request(self, model_call):
         if not self.pending:
             return ""
         revision = self.revision
 
-        # The original PoS owns scheduling, update, repair and Sentinel audit.
-        # Do not alter its call roles, prompts, payloads or failure bookkeeping.
         def contract_call(**kwargs):
-            kwargs["prompt"] += self.response_contract(kwargs["role"])
+            # The tool already carries the entire schema. Keep its cross-array
+            # constraint explicit without rendering a second schema in prose.
+            if self.adaptive:
+                kwargs["prompt"] += (
+                    f"\nTotal world records <= {self.options['max_records']}. Use the tool schema. "
+                    "Prefer a few short task-relevant facts, gaps and evidence IDs. "
+                    "Keep every unresolved obligation. Omit background objects."
+                )
+            else:
+                kwargs["prompt"] += self.response_contract(kwargs["role"])
             if self.visual_enabled:
                 # Same delivered evidence for belief, repair and independent
                 # review. This is an input bridge, never a world-state rewrite.

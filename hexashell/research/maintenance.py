@@ -53,6 +53,51 @@ def state_report(reply):
         return None
 
 
+def unpack_world(data):
+    """Decode the unambiguous extra nesting emitted by some tool callers.
+
+    Keep all fields unchanged. A missing, conflicting or extra key is for
+    the validator. This is never applied to a Sentinel response.
+    """
+    if not isinstance(data, dict) or data.keys() != {"world"}:
+        return data
+    inner = data["world"]
+    physical = ("entities", "states", "relations")
+    goals = ("epistemic", "achievement", "active_gap")
+    if not isinstance(inner, dict) or inner.keys() != set(physical + goals):
+        return data
+    return {"world": {k: inner[k] for k in physical}, **{k: inner[k] for k in goals}}
+
+
+def compact_evidence(payload):
+    """Avoid sending full records twice and nested JSON as escaped prose.
+
+    Only change the model-facing copy. Delivery, citations and validation
+    still use the original evidence registry and its original timestamps.
+    """
+    out = dict(payload)
+    provided = set()
+    for key in ("new_evidence", "referenced_evidence"):
+        rows = []
+        for entry in payload.get(key, []):
+            row = dict(entry)
+            provided.add(row["id"])
+            if row.get("type") == "tool" and row.get("text_complete", True):
+                try:
+                    value = json.loads(row["text"])
+                except (KeyError, TypeError, ValueError):
+                    pass  # Preserve partial or non-JSON text verbatim.
+                else:
+                    if isinstance(value, dict):
+                        row["text"] = value
+            rows.append(row)
+        out[key] = rows
+    out["available_evidence"] = [
+        row for row in payload.get("available_evidence", []) if row["id"] not in provided
+    ]
+    return out
+
+
 def messages_for(prompt, payload, images):
     named = list(images.items()) if isinstance(images, dict) else list(images)
     content = [
@@ -87,6 +132,12 @@ class Maintenance:
         self.log = episode.rec.event
         s = episode.s
         self.limit = s.research_max_requests
+        self.adaptive = bool(pos and getattr(s, "pos_adaptive", False))
+        self.proactive_attempts = 0
+        self.proactive_limit = None
+        self.proactive = False
+        self.follow = 0
+        self.last_review_turn = 0
         self.attempts = self.calls = self.rounds = 0
         self.usage = dict.fromkeys(episode.tokens, 0)
         self.reserve = 0
@@ -98,6 +149,9 @@ class Maintenance:
             and self.limit >= 0
         ):
             raise ValueError("Invalid PoS budget fraction, stage duration or research request limit")
+        if self.adaptive and self.limit:
+            # Reserve a belief + independent review for explicit completion.
+            self.proactive_limit = max(0, int(self.limit * s.pos_budget_fraction) - 2)
         self.budget = 0.0 if s.script else s.budget_s * s.pos_budget_fraction
         # Permit an initial pair and a reserved final review even on short episodes.
         self.stage = min(s.request_timeout_s, s.pos_stage_s or min(120.0, self.budget / 6))
@@ -107,12 +161,40 @@ class Maintenance:
         episode.gateway.before_attempt = self.admit
 
     def admit(self):
-        if self.limit and self.attempts + self.reserve >= self.limit:
+        if not self.available(1 + self.reserve) or not self._room(1 + self.follow):
             raise GatewayError("Research request limit reached", "request_limit")
         self.attempts += 1
+        if self.proactive:
+            self.proactive_attempts += 1
 
     def available(self, count):
         return not self.limit or self.limit - self.attempts >= count
+
+    def _room(self, count):
+        """Reserve follow-up calls even when the gateway retries a failed request."""
+        if self.proactive and self.proactive_limit is not None:
+            return self.proactive_attempts + count <= self.proactive_limit
+        return True
+
+    def _trigger(self):
+        """Use driver feedback and elapsed executor turns, not the number of tool calls."""
+        pos = self.pos
+        turns = self.ep.turns - self.last_review_turn
+        if not turns or not pos.pending:
+            return None
+        failure = (pos.latest_feedback or {}).get("last_failure") or {}
+        if failure.get("type") in ("dropped", "empty_grasp"):
+            return failure["type"]
+        if pos.failure_streak >= 2:
+            # A negative feasibility preview may be intentional exploration.
+            index = failure.get("call")
+            if index is None or not pos.records[index].kwargs.get("dry_run"):
+                return "repeated_failure"
+        if min(pos.no_execution_cells, turns) >= 6:
+            return "observation_stall"
+        if turns >= 12:
+            return "long_interval"
+        return None
 
     def run(self, *, final=False):
         if not self.pos or not self.budget:
@@ -128,19 +210,30 @@ class Maintenance:
             round_limit=3 * self.stage,
             minimum=2 * self.stage,
         )
-        planner = 0 if final else 1
-        allowance = min(plan["allowance_s"], self.budget - self.spent, remaining - planner * self.stage)
-        due = plan["due"] and allowance >= (2 if final else 2 * self.stage) and self.available(2 + planner)
-        self.log(dict(kind="pos_schedule", final=final, admitted=due, **plan))
+        routine = self.adaptive and not final
+        reason = self._trigger() if routine else plan["trigger"]
+        # The next execution request and a possible final chain stay available.
+        planner = 0 if final else (3 if routine else 1)
+        reserve_time = 2 * self.stage if routine else 0
+        allowance = min(plan["allowance_s"], self.budget - self.spent - reserve_time,
+                        remaining - planner * self.stage)
+        room = not routine or self.proactive_limit is None or self.proactive_attempts + 2 <= self.proactive_limit
+        due = (plan["due"] and (not routine or reason is not None) and room
+               and allowance >= (2 if final else 2 * self.stage) and self.available(2 + planner))
+        self.log(dict(kind="pos_schedule", final=final, admitted=due, event=reason,
+                      request_room=room, effective_allowance_s=max(0, allowance), **plan))
         if not due:
             return False
         self.until = start + allowance
         self.planner = planner
+        self.proactive = routine
+        self.last_review_turn = ep.turns
         try:
             self.pos.before_request(self._ask)
             self.rounds += 1
             return True
         finally:
+            self.proactive = False
             self.spent += time.monotonic() - start
             self.log(dict(kind="pos_budget", spent_s=self.spent, calls=self.calls, allowance_s=allowance))
 
@@ -157,7 +250,8 @@ class Maintenance:
         ep = self.ep
         now = time.monotonic()
         timeout = self._timeout(role, self.until - now)
-        if ep.session.over or timeout <= 1 or not self.available(1 + follow + self.planner):
+        if (ep.session.over or timeout <= 1 or not self.available(1 + follow + self.planner)
+                or not self._room(1 + follow)):
             self.log(dict(kind="pos_skipped", role=role, reason="stage_budget_or_stop"))
             return None
         tool = {
@@ -173,7 +267,11 @@ class Maintenance:
                 },
             },
         }
+        if self.adaptive:
+            prompt += " available_evidence lists only IDs not already in new_evidence or referenced_evidence."
+            payload = compact_evidence(payload)
         messages = messages_for(prompt, payload, images)
+        self.follow = follow
         self.reserve = follow + self.planner
         self.calls += 1
         try:
@@ -182,11 +280,16 @@ class Maintenance:
             self.log(dict(kind="pos_gateway_error", role=role, reason=exc.kind, timeout_s=timeout))
             return None
         finally:
-            self.reserve = 0
+            self.reserve = self.follow = 0
         for key in self.usage:
             self.usage[key] += reply.usage.get(key, 0)
             ep.tokens[key] += reply.usage.get(key, 0)
         data = state_report(reply)
+        if self.adaptive and role in ("pos_belief", "pos_repair"):
+            decoded = unpack_world(data)
+            if decoded is not data:
+                self.log(dict(kind="pos_world_unpacked", role=role))
+                data = decoded
         self.log(
             dict(
                 kind="pos_response",
@@ -208,4 +311,6 @@ class Maintenance:
             maintenance_tokens=self.usage,
             maintenance_seconds=round(self.spent, 3),
             maintenance_rounds=self.rounds,
+            proactive_attempts=self.proactive_attempts,
+            proactive_limit=self.proactive_limit,
         )

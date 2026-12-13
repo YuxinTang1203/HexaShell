@@ -334,6 +334,8 @@ def trapping_health(transitions, belief, options):
 class BeliefMemory:
     """Per-episode evidence registry, belief transaction and trapping monitor."""
 
+    adaptive = False
+
     def __init__(self, task, initial_images, log, options):
         config = options or {}
         validate_options(config)
@@ -877,30 +879,42 @@ not execute retries. Belief maintenance shares your time and request budget.
                 self._log("model_call_error", role=role, error_type=type(exc).__name__)
                 return None
 
+        retry_review = False
         for attempt in range(1 + self.options["repair_attempts"]):
             role = "pos_belief" if attempt == 0 else "pos_repair"
-            raw = ask(
-                role,
-                BELIEF_PROMPT,
-                {**payload, "repair_issues": issues, "rejected_candidate": rejected},
-            )
-            if raw is None:
-                break
-            for reference, _ in images:
-                self.evidence[reference]["inspected"] = True
-            try:
-                candidate = self._validate(raw)
-            except (ValueError, TypeError, KeyError) as exc:
-                issues = exc.issues if isinstance(exc, ProtocolIssues) else [str(exc)]
-                rejected = copy.deepcopy(raw)
-                self.last_status = "candidate_rejected"
-                self._log("candidate_rejected", issues=issues, candidate=raw)
-                continue
-            audit = ask("pos_sentinel", SENTINEL_PROMPT, {**payload, "candidate": candidate})
+            if not retry_review:
+                raw = ask(
+                    role,
+                    BELIEF_PROMPT,
+                    {**payload, "repair_issues": issues, "rejected_candidate": rejected},
+                )
+                if raw is None:
+                    break
+                for reference, _ in images:
+                    self.evidence[reference]["inspected"] = True
+                try:
+                    candidate = self._validate(raw)
+                except (ValueError, TypeError, KeyError) as exc:
+                    issues = exc.issues if isinstance(exc, ProtocolIssues) else [str(exc)]
+                    rejected = copy.deepcopy(raw)
+                    self.last_status = "candidate_rejected"
+                    self._log("candidate_rejected", issues=issues, candidate=raw)
+                    continue
+            audit_input = {**payload, "candidate": candidate}
+            if retry_review:
+                audit_input["review_format_errors"] = issues
+                self._log("retry_review_format", issues=issues)
+            audit = ask("pos_sentinel", SENTINEL_PROMPT, audit_input)
             if audit is None:
                 self.last_status = "audit_unavailable"
                 break
             audit_issues = self._protocol_issues(audit, "pos_sentinel")
+            # A malformed reviewer envelope says nothing about the candidate.
+            # Spend the existing repair slot on the independent reviewer only.
+            # A valid rejection still requires a new candidate and a new audit.
+            retry_review = self.adaptive and bool(audit_issues) and (
+                not isinstance(audit, dict) or audit.get("accepted") is not False
+            )
             if not audit_issues and audit["accepted"]:
                 try:
                     candidate = self.reviewed_candidate(candidate, audit)
