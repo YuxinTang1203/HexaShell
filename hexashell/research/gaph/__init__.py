@@ -12,7 +12,8 @@ import weakref
 from ...robot.results import Thing
 
 GUIDE = """
-For a pickup, consider Fast before hand-writing a grip. With the current measured Thing o,
+For a pickup, consider Fast before hand-writing a grip. Both helpers accept a current
+measured Thing o or its ID. For remeasurement use robot.measure(o) with the Thing.
 p=robot.fast_grasp(o) gives one editable vertical grip or None (missing geometry or yaw).
 Both GAPH helpers are optional and read-only. Inspect p before using it. For each leg,
 print(robot.goto(**p['pregrasp'], dry_run=True)) or, from the pregrasp, preview p['contact'].
@@ -20,9 +21,13 @@ Check Move.reached, notes and alternatives. A preview only checks from the curre
 Use robot.goto(**p['pregrasp']) if suitable. Check actual arrival, identity and clearance
 before robot.goto(**p['contact']). Keep the support clearance when editing a grip,
 especially for thin objects. Remeasure and refresh the plan if the target may have moved.
-After closing, keep the actual wrist heading if the driver flipped it. Preview the lift.
+Close separately at contact. If holding, avoid opening on a new approach. Keep the actual
+heading if the wrist flipped. Preview the lift from contact before changing pitch under load.
 When the box is too wide, ambiguous or lacks yaw, consider inspecting a local grip using
-w=robot.agp(o). Inspect w.cameras, w.mask(cam), w.pixels(cam), w.pairs. AGP pixels are
+w=robot.agp(o). Print w.grip_section() to inspect the Fast contact or pass xyz= and yaw=
+to test your own location and closing direction (degrees). This estimates a projected mask
+width only. If estimated, inspect centered_xyz[:2] before editing XY on both waypoints.
+Inspect w.cameras, w.mask(cam), w.pixels(cam), w.pairs. AGP pixels are
 (row,column), the reverse of robot's (x,y). w.on_plane(cam,rc,z) assumes a height.
 w.triangulate(pair_id,rc_a,rc_b) requires corresponding points. Both return ['xyz'] and
 ['valid']. Use valid world points (m) with w.project, w.fit_axis, w.fit_plane, w.extent
@@ -67,6 +72,9 @@ class Gaph:
         snap = self.host.snap
         if (thing is None or not thing.found or getattr(snap, "pictures_behind", 0)
                 or thing.step != snap.step or thing.seq != snap.seq
+                # A native multi-mask result can inherit its first view's seq.
+                # The center and yaw depend on the whole measurement.
+                or any(mask.seq != snap.seq for mask in thing.masks.values())
                 or (thing.id in self._failed and self._failed[thing.id]() is thing)):
             raise ValueError("Measure this instance in the current view first")
         return thing
@@ -105,17 +113,30 @@ class Gaph:
         if not self.is_current(thing):
             return ""
         identity = thing.id
-        width = thing.size[1] if thing.size is not None else None
-        wide = width is not None and width > self.host.rig.gripper.open_gap_m
-        local = f"Consider robot.agp({identity}) for a local grip."
-        if self._geometry(thing) is None:
+        prefix = f"Thing#{identity}: "
+        if (thing.on or "").startswith("held by "):
+            return (prefix + f"reported {thing.on}. Check retention and preview a lift or transport "
+                    "from the actual pose. Executing a Fast approach opens the gripper.")
+        geometry = self._geometry(thing)
+        if geometry is None:
             missing = thing.grip_yaw is None or not math.isfinite(thing.grip_yaw)
             reason = "no grip yaw" if missing else "incomplete or inconsistent geometry"
-            return f"Thing#{identity}: Fast unavailable ({reason}). {local}"
-        if wide:
-            return f"Thing#{identity}: measured width exceeds the open gripper. {local}"
-        return (f"Thing#{identity}: optional p=robot.fast_grasp({identity}). If p, preview "
-                "robot.goto(**p['pregrasp'], dry_run=True). Keep contact above the support.")
+            return (prefix + f"Fast unavailable ({reason}). Check the masks with w=robot.agp({identity}). "
+                    "Test w.grip_section(xyz=point, yaw=angle) using your own estimates.")
+        if len(thing.views) == 1:
+            prefix += "Single view. Check height and identity before relying on this grip. "
+        width = thing.size[1] if thing.size is not None else None
+        gap = self.host.rig.gripper.open_gap_m
+        if width is not None and width > gap:
+            return (prefix + f"Box width {1000 * width:.0f} mm exceeds opening {1000 * gap:.0f} mm. "
+                    f"Inspect a local slice with print(robot.agp({identity}).grip_section()). "
+                    "A projected width alone cannot establish a grasp.")
+        support = max(self.host.rig.table_z, thing.on_z or self.host.rig.table_z)
+        z = geometry[3]
+        advice = (f"Thin target. Keep the vertical contact floor z={z:.4f} m when editing."
+                  if z > thing.top - .020 and z >= support + .015 else "Keep contact above the support.")
+        return (prefix + f"Optional p=robot.fast_grasp({identity}). If p, preview "
+                f"robot.goto(**p['pregrasp'], dry_run=True). {advice}")
 
     def _fast(self, identity, *, arm=None):
         thing = self._current(identity)
@@ -152,7 +173,12 @@ class Gaph:
             version += 1
             self._versions[thing.id] = weakref.ref(thing), version
         self.log(dict(kind="minimal_agp", instance_id=str(thing.id), step=thing.step, cameras=list(frames)))
-        return dict(frames=frames, center=thing.center_xyz, snapshot_id=(thing.id, thing.step), version=version)
+        geometry = self._geometry(thing)
+        section = dict(open_gap_m=self.host.rig.gripper.open_gap_m,
+                       xyz=(geometry[0], geometry[1], geometry[3]) if geometry else None,
+                       yaw=thing.grip_yaw)
+        return dict(frames=frames, center=thing.center_xyz, snapshot_id=(thing.id, thing.step),
+                    version=version, section=section)
 
     def _check(self, identity, version):
         thing = self._current(identity)

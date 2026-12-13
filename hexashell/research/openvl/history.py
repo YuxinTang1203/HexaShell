@@ -99,7 +99,9 @@ class PassiveVisualHistory:
                              result_use="not_inferred_from_temporal_proximity")
         elif name in ("find", "measure", "to_pixel", "to_world", "camera", "openvl_locate_candidate"):
             # Keep structured geometry but avoid duplicating whole mask and image arrays.
-            ref = self.store("perception", tool=name, call_index=index,
+            reading = f"measure_{index}"
+            links = [reading] if reading in self.aliases else []
+            ref = self.store("perception", tool=name, call_index=index, links=links,
                              arguments=args, result=public_result(result), error=error)
             if ref:
                 self.evidence_refs.append(ref)
@@ -127,15 +129,19 @@ class PassiveVisualHistory:
 
     def event(self, kind, values):
         if kind not in {"visual_data_read", "visual_candidate_read", "selected_mask_geometry",
-                        "visual_plane_projection", "perception_choice_required", "image_recall"}:
+                        "visual_plane_projection", "perception_choice_required", "image_recall",
+                        "measurement_linked"}:
             return
-        links = [values.get("binding_id"), values.get("source_image_id")]
+        links = [values.get("binding_id"), values.get("source_image_id"), values.get("prior_measurement_id")]
+        links.extend(values.get("view_image_ids", {}).values())
         links.extend(values.get("image_ids") or [])
         source = values.get("source") or {}
         links.append(source.get("image_id"))
-        ref = self.store(kind, links=links, call_index=values.get("primitive_ledger_index"),
+        ref = self.store(kind, links=links, call_index=values.get("primitive_ledger_index", self.call_index),
                          result=values, relation="explicit_helper_or_capability_evidence")
         if ref:
+            if kind == "measurement_linked":
+                self.aliases[values["measurement_id"]] = ref
             self.evidence_refs.append(ref)
 
     def finish(self, output, delivered):

@@ -155,7 +155,6 @@ class OpenVL:
         self._geometry_contexts = {}
         self._routes = []
         self._measurements.clear()
-        self._last_measurement.clear()
         self.history.safely(self.history.begin, name, args)
 
     def after_tool(self, output=None):
@@ -175,6 +174,7 @@ class OpenVL:
         for row in self._routes:
             if row.get("source"):
                 row["source"] = self.frame_context(row["source"]["image_id"])
+                row["selection_hint"] = self._selection_hint(row)
             row["image_contexts"] = [self.frame_context(ref) for ref in row.get("images", ())]
             packet.setdefault("routed_perception", []).append(row)
         # These are links to measurements, not additional delivered pictures.
@@ -182,7 +182,9 @@ class OpenVL:
         for record in self._measurements:
             source = self.frame_context(record["source_image_id"])
             latest = self._last_measurement.get(record["instance_id"]) == record["measurement_id"]
-            current = record["found"] and latest and source["current_camera_pixels"]
+            current = (record["found"] and latest and source["current_camera_pixels"]
+                       and all(self.frame_context(ref)["current_camera_pixels"]
+                               for ref in record.get("view_image_ids", {}).values()))
             packet.setdefault("measurement_evidence", []).append(dict(record, current_eligible=current))
         self.history.safely(self.history.finish, output, self._delivered)
         self.persist()
@@ -215,11 +217,42 @@ class OpenVL:
         if selection == "mask" and number is None:
             # The worker may edit a returned Mask. Never infer a choice from its id alone.
             return
+        self._remember_measurement(thing, selection, frame_id, binding, number)
+
+    def _native_measurement(self, thing, selection):
+        """Link native remeasurements, clicks and mask lists to the actual views used.
+
+        A Thing id preserves the link to the previous measurement, never the old
+        text binding. A lost object has no current pixels. Do not issue a new
+        robot observation or SAM request just to attach provenance.
+        """
+        views = {}
+        snap = self.host.snap
+        for camera, mask in thing.masks.items():
+            registered = self.host.scene.masks.get(mask.id)
+            # A native measure can accept an earlier Mask. Its pixels must not be
+            # timestamped with the newer observation, even for a stationary camera.
+            ref = None
+            if registered is not None:
+                _, view = registered
+                if (view.cam == camera and view.seq == mask.seq == thing.seq == snap.seq
+                        and np.array_equal(view.image, snap.images.get(camera))):
+                    ref = self.register_frame(view.image, camera=camera, phase="native_measurement")
+            views[camera] = ref
+        self._remember_measurement(thing, selection, next(iter(views.values()), None), views=views)
+
+    def _remember_measurement(self, thing, selection, frame_id, binding=None, number=None, views=None):
+        frame = self.frames.get(frame_id, {})
         record = dict(measurement_id=f"measure_{self.history.call_index}", selection=selection,
                       binding_id=binding, candidate_number=number, instance_id=thing.id or None,
-                      found=thing.found, source_image_id=frame_id, camera=frame["camera"],
-                      source_step=frame["source_step"], source_seq=frame["source_seq"],
-                      action_revision=frame["action_revision"])
+                      found=thing.found, source_image_id=frame_id, camera=frame.get("camera"),
+                      source_step=frame.get("source_step"), source_seq=frame.get("source_seq"),
+                      action_revision=frame.get("action_revision"))
+        if views is not None:
+            record["view_image_ids"] = views
+        previous = self._last_measurement.get(thing.id)
+        if previous in self.history.aliases:
+            record["prior_measurement_id"] = previous
         self._measurements.append(record)
         self.event("measurement_linked", **record)
 
@@ -501,9 +534,22 @@ class OpenVL:
             # Mask arrays/RLE stay in memory; canonical boxes/scores remain visible.
             if isinstance(payload["data"], dict):
                 payload["data"].pop("masks", None)
+            payload["selection_hint"] = self._selection_hint(payload)
         elif name == "Zoom_In_Tool" and adjustment:
             payload["argument_adjustment"] = adjustment
         return payload
+
+    @staticmethod
+    def _selection_hint(row):
+        if not row["source"]["current_camera_pixels"]:
+            return "Historical or derived pixels. Ground the current camera before measuring."
+        candidates = row.get("candidates", [])
+        if not candidates or not row.get("binding_ids"):
+            return "No selectable mask. Check visibility, a different camera or a revised description."
+        binding = row["binding_ids"][0]
+        number = "1" if len(candidates) == 1 else "n"
+        prefix = "" if len(candidates) == 1 else f"Inspect numbers 1–{len(candidates)} and choose n. "
+        return prefix + f"Use o = robot.locate_candidate({binding!r}, {number}), then check o.found."
 
     def _route(self, name, query, view, proposals):
         """Intercept the exact SAM3 proposals of Scene, before implicit measurement."""
@@ -538,7 +584,11 @@ class OpenVL:
         elif assessment["choice_required"]:
             row["route_status"] = "choice_required" if name == "measure" else "explicit_mask_list"
             self._deliver(row)
-            self._routes.append(row)
+            # Keep the complete native payload in the event log. Duplicated
+            # renderer prose and normalized coordinates can bury the choice.
+            self._routes.append({key: row[key] for key in (
+                "route_status", "routing", "source", "binding_ids", "candidates",
+                "ambiguity_assessment", "images")})
         self.event("automatic_perception_result", payload=row)
         if row["route_status"] == "choice_required":
             self.choice_boundaries += 1
@@ -612,11 +662,19 @@ class OpenVL:
                         self._mask_bindings = {k: v for k, v in self._mask_bindings.items() if k in scene.masks}
                         self._mask_bindings.update({m.id: binding for m in result})
                 return result
-            if name == "measure" and isinstance(target, Mask):
+            if name == "measure":
                 result = self.host.dispatch(name, args, kwargs)
-                binding = self._mask_bindings.get(target.id)
+                binding = self._mask_bindings.get(target.id) if isinstance(target, Mask) else None
                 if binding is not None:
                     self.history.safely(self._link_measurement, result, binding, "mask")
+                else:
+                    if isinstance(target, Thing):
+                        selection = "remeasure"
+                    elif isinstance(target, (tuple, list)) and target and isinstance(target[0], str):
+                        selection = "pixel"
+                    else:
+                        selection = "native_mask"
+                    self.history.safely(self._native_measurement, result, selection)
                 return result
         result = self.host.dispatch(name, args, kwargs)
         if name == "camera":

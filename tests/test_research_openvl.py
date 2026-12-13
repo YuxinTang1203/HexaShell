@@ -182,8 +182,11 @@ def test_measurement_handoff_rechecks_motion_and_remeasurement(native):
     v.before_tool()
     item = r.measure("red block")
     assert r.measure(item).found
-    link, = v.after_tool()["measurement_evidence"]
+    link, renewed = v.after_tool()["measurement_evidence"]
     assert not link["current_eligible"]  # same-step native refresh replaced its measurement
+    assert renewed["current_eligible"] and renewed["selection"] == "remeasure"
+    assert renewed["prior_measurement_id"] == link["measurement_id"]
+    assert renewed["binding_id"] is None and renewed["candidate_number"] is None
 
 
 def test_measurement_handoff_handles_stale_mask_and_lagged_camera(native):
@@ -438,3 +441,119 @@ def test_old_candidate_cannot_be_revived_by_identical_new_frame(native):
     assert r.visual_candidate(second["binding_ids"][0], 1)["source"]["current_camera_pixels"]
     with pytest.raises(CallFailed, match="current original"):
         r.locate_candidate(first["binding_ids"][0], 1)
+
+
+def test_remeasure_after_motion_registers_actual_views_without_promoting_old_binding(native):
+    v, r = native.v, native.robot
+    first = ground(v, query="red block")
+    binding = first["binding_ids"][0]
+    v.before_tool()
+    original = r.locate_candidate(binding, 2, cams=["head"])
+    assert original.found and original.views == ["head"]
+    previous, = v.after_tool()["measurement_evidence"]
+    v.before_tool()
+    r.wait(1)
+    step = native.table.step
+    fresh = r.measure(original)
+    assert fresh.found and len(fresh.views) > 1 and fresh.id == original.id
+    calls = len(native.scene.sam.calls)
+    packet = v.after_tool()
+    assert set(packet) == {"measurement_evidence"} and len(native.pictures) == 1
+    link, = packet["measurement_evidence"]
+    assert link["selection"] == "remeasure" and link["instance_id"] == original.id
+    assert link["prior_measurement_id"] == previous["measurement_id"]
+    assert link["binding_id"] is None and link["candidate_number"] is None
+    assert link["current_eligible"] and link["source_step"] == step
+    assert set(link["view_image_ids"]) == set(fresh.views)
+    for cam, ref in link["view_image_ids"].items():
+        source = v.frame_context(ref)
+        assert source["camera"] == cam and source["source_step"] == step
+        assert source["current_camera_pixels"] and source["phase"] == "native_measurement"
+        assert ref != previous["source_image_id"]
+    with pytest.raises(CallFailed, match="current original"):
+        r.locate_candidate(binding, 2)
+    context = r.visual_context(link["measurement_id"])
+    assert context["historical"] and not context["current_target"]
+    assert previous["measurement_id"] in context["record"]["links"]
+    assert r.visual_context(previous["measurement_id"])["record"]["result"]["binding_id"] == binding
+    assert native.table.step == step and calls == len(native.scene.sam.calls)
+
+
+def test_failed_native_refresh_cannot_reuse_prior_geometry(native):
+    v, r = native.v, native.robot
+    v.before_tool()
+    original = r.measure("red block")
+    assert original.found
+    native.table.boxes.clear()
+    r.wait(1)
+    lost = r.measure(original)
+    assert not lost.found and lost.id == original.id
+    old, latest = v.after_tool()["measurement_evidence"]
+    assert not old["current_eligible"] and not latest["current_eligible"]
+    assert latest["prior_measurement_id"] == old["measurement_id"]
+    assert not latest["found"] and latest["binding_id"] is None
+    assert not latest["view_image_ids"] and latest["source_image_id"] is None
+    assert latest["instance_id"] == old["instance_id"]
+
+
+def test_pixel_and_native_mask_retain_their_source_without_guessing_a_binding(native):
+    v, r = native.v, native.robot
+    view = native.scene.view("head")
+    xy = view.camera.pixel(native.table.boxes[0].center)
+    v.before_tool()
+    measured = r.measure(("head", xy))
+    assert measured.found
+    pixel, = v.after_tool()["measurement_evidence"]
+    assert pixel["selection"] == "pixel" and pixel["current_eligible"]
+    assert pixel["binding_id"] is None and pixel["camera"] == "head"
+    v.before_tool()
+    mask = r.find("head", at=xy)[0]
+    assert r.measure(mask).found
+    current, = v.after_tool()["measurement_evidence"]
+    assert current["selection"] == "native_mask" and current["current_eligible"]
+    v.before_tool()
+    r.wait(1)
+    old = r.measure([mask])
+    assert old.found
+    stale, = v.after_tool()["measurement_evidence"]
+    assert not stale["current_eligible"] and stale["source_image_id"] is None
+    assert stale["view_image_ids"]["head"] is None
+
+
+def test_grounding_and_ambiguous_measure_offer_specific_current_binding(native):
+    v, r = native.v, native.robot
+    prompt = v.prompt()
+    assert "robot.measure(o" in prompt and "not an integer id" in prompt
+    raw = ground(v)
+    assert f"robot.locate_candidate('{raw['binding_ids'][0]}', n)" in raw["selection_hint"]
+    v.before_tool()
+    with pytest.raises(CallFailed, match="PerceptionChoiceRequired"):
+        r.measure("block")
+    route, = v.after_tool()["routed_perception"]
+    assert "data" not in route and "evidence" not in route
+    assert route["binding_ids"][0] in route["selection_hint"]
+    assert route["binding_ids"] != raw["binding_ids"]
+    assert len(route["candidates"]) == 2 and len(route["images"]) == 1
+    v.before_tool()
+    with pytest.raises(CallFailed, match="PerceptionChoiceRequired"):
+        r.measure("block")
+    r.wait(1)
+    stale, = v.after_tool()["routed_perception"]
+    assert "locate_candidate" not in stale["selection_hint"]
+    assert not stale["source"]["current_camera_pixels"]
+    historical = ground(v, image_id=raw["source"]["image_id"])
+    assert "locate_candidate" not in historical["selection_hint"]
+
+
+def test_mixed_current_and_stale_mask_views_invalidate_entire_measurement(native):
+    v, r = native.v, native.robot
+    earlier = r.find("left_wrist", "red block")[0]
+    r.wait(1)
+    current = r.find("head", "red block")[0]
+    v.before_tool()
+    item = r.measure([current, earlier])
+    assert item.found and len(item.views) == 2
+    link, = v.after_tool()["measurement_evidence"]
+    assert link["source_image_id"] and v.frame_context(link["source_image_id"])["current_camera_pixels"]
+    assert link["view_image_ids"]["left_wrist"] is None
+    assert not link["current_eligible"]

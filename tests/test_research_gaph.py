@@ -129,6 +129,7 @@ p = robot.fast_grasp(o)
 p['pregrasp']['pitch'] = 45
 assert robot.goto(**p['pregrasp'], dry_run=True).dry_run
 w = robot.agp(o.id)
+assert w.grip_section()['status'] == 'estimated'
 xy = w.pixels('head')
 h = w.on_plane('head', xy, o.top)
 xyz = h['xyz'][h['valid']]
@@ -249,4 +250,78 @@ def test_elevated_support_and_invalid_measurement(native):
         assert robot.fast_grasp(o) is None
         assert "agp" in gaph.hint(o)
         setattr(o, attr, previous)
+    assert host.driver.actions == 0
+
+
+def test_section_reuses_native_views_and_expires(native):
+    robot, host, _, log = native
+    o = robot.measure("red block")
+    w = robot.agp(o)
+    section = w.grip_section()
+    assert section["status"] == "estimated"
+    assert section["camera_count"] == 3
+    assert section["grade"] == "CONDITIONAL_MASK_SECTION"
+    assert section["projected_width_m"] == pytest.approx(o.size[1], abs=.005)
+    assert section["opening_margin_m"] == pytest.approx(host.rig.gripper.open_gap_m - section["projected_width_m"])
+    assert not [r for r in log if r["kind"] == "minimal_fast"]
+    p = robot.fast_grasp(o)
+    contact = p["contact"]
+    assert w.grip_section(contact["xyz"], contact["yaw"]) == section
+    section["centered_xyz"][0] = 1000
+    assert w.grip_section()["centered_xyz"][0] < 1
+    with pytest.raises(ValueError, match="finite"):
+        w.grip_section(yaw=np.nan)
+    robot.measure(o)
+    with pytest.raises(CallFailed, match="Measurement replaced"):
+        w.grip_section()
+    assert host.driver.actions == 0
+
+
+def test_section_distinguishes_width_orientation_and_clipped_masks():
+    # Downward pinhole: 1 mm per pixel at z=0. Offset the mask to check recentering.
+    pose = np.eye(4)
+    pose[2, 3] = 1.
+    k = [[1000, 0, 100], [0, 1000, 100], [0, 0, 1]]
+    mask = np.zeros((201, 201), bool)
+    mask[50:151, 90:131] = True
+    blind = np.zeros_like(mask)
+
+    def workspace():
+        frame = dict(k=k, pose=pose, mask=mask, robot=blind)
+        return GeometryWorkspace({"cam_head": frame}, [0., 0., 0.], (1, 0), check_current=lambda: None,
+                                 section=dict(open_gap_m=.089, xyz=[0., 0., 0.], yaw=None))
+
+    w = workspace()
+    assert w.grip_section()["reason"] == "supply_xyz_and_yaw"
+    narrow = w.grip_section(yaw=0.)
+    assert narrow["projected_width_m"] == pytest.approx(.041, abs=.0005)
+    assert narrow["centered_xyz"] == pytest.approx([.01, 0., 0.], abs=.0005)
+    assert narrow["min_side_margin_m"] == pytest.approx(.014, abs=.0005)
+    broad = w.grip_section(yaw=90.)
+    assert broad["projected_width_m"] == pytest.approx(.101, abs=.0005 + 1e-12)
+    assert broad["opening_margin_m"] < 0
+    assert w.grip_section([1., 0., 0.], 0.)["status"] == "unknown"
+    blind[:, 110:140] = True
+    cropped = workspace().grip_section(yaw=0.)
+    assert cropped["reason"] == "edge_clipped_or_occluded"
+    assert "robot_occluded" in cropped["rejected_views"]["cam_head"]
+    assert cropped["projected_width_m"] is None and cropped["centered_xyz"] is None
+    blind[:] = False
+    mask[:, 110:115] = False
+    assert workspace().grip_section(yaw=0.)["reason"] == "disconnected_or_occluded"
+
+
+def test_hints_differentiate_lift_and_local_width(native):
+    robot, host, gaph, _ = native
+    o = robot.measure("red block", cams=["head"])
+    o.grip_yaw = 0.
+    o.top = host.rig.table_z + .020
+    hint = gaph.hint(o)
+    assert "Single view" in hint and "z=0.7800" in hint
+    o.size = (.15, .10, .02)
+    hint = gaph.hint(o)
+    assert "grip_section()" in hint and "100 mm" in hint
+    o.on = "held by right"
+    hint = gaph.hint(o)
+    assert "retention" in hint and "fast_grasp(" not in hint
     assert host.driver.actions == 0

@@ -519,3 +519,108 @@ def test_nested_world_keeps_all_fields_and_still_needs_audit(pos):
     assert pos.revision == 0 and pos.pending
     pos.before_request(Script(unpack_world(raw), audit()))
     assert pos.revision == 1 and not pos.pending
+
+
+def test_adaptive_tracks_unreviewed_evidence_and_intent_without_accepting_claims(pos):
+    pos.adaptive = True
+    seed = copy.deepcopy(pos.belief)
+    first = pos.executor_state()["decision"]
+    assert first["reviewed_through"] is None and first["goal"]["id"] == "task-root"
+    assert first["unreviewed_images"] == ["obs-0-image-0"]
+    pos.begin_cell({"phase": "observe", "missing": "Which side is clear?", "expected": "Right side clear"})
+    pos.after_cell("measured", [{"name": "measure", "summary": {"id": 4, "found": True}}])
+    decision = pos.executor_state()["decision"]
+    assert decision["executor_intent"]["missing"] == "Which side is clear?"
+    assert decision["latest_result"] == decision["unreviewed_measurement"] == "obs-1"
+    assert pos.belief == seed and not pos.approved
+    pos.after_cell("motion", [{"name": "goto", "stateful": True, "summary": {"reached": True}}])
+    decision = pos.executor_state()["decision"]
+    assert decision["unreviewed_images"] == [] and decision["unreviewed_motion"] == "obs-2"
+    assert "unreviewed_measurement" not in decision and "executor_intent" not in decision
+    assert pos.belief == seed and not pos.approved
+    script = Script(None)
+    pos.before_request(script)
+    assert script.calls[0]["payload"]["decision"] == decision
+    assert pos.executor_state()["decision"] == decision and pos.pending
+
+
+def test_adaptive_review_redirects_future_attempts_and_new_feedback_retires_advice(pos):
+    pos.adaptive = True
+    pos.begin_cell({"goal": "task-root", "expected": "Inspect object"})
+    pos.after_cell("look", [{"name": "look"}])
+    state = candidate()
+    state["epistemic"] = [{"id": "clear", "target": "Which side is clear?", "entities": ["block"]}]
+    state["active_gap"] = {"type": "epistemic", "id": "clear"}
+    state["achievement"].append({"id": "place", "target": "Place the block", "entities": ["block"]})
+    review = audit()
+    review["directive"].update(
+        mode="observe", next_step="Check clearance", decision_critical_missing="Clearance"
+    )
+    pos.before_request(Script(state, review))
+    decision = pos.executor_state()["decision"]
+    assert decision["reviewed_question"] == "Which side is clear?"
+    assert decision["reviewed_through"] == 1 and "executor_intent" not in decision
+    assert decision["goal"]["id"] == "pick" and decision["open_goals"] == ["pick", "place"]
+    assert handoff(pos)["directive"]["next_step"] == "Check clearance"
+    assert pos.active == "task-root"  # the older attempt still owns its outcome
+    pos.begin_cell()
+    assert pos.active == "pick"
+    pos.after_cell(
+        "fresh", [{"name": "look"}], [("head", b"second", {"call": 0, "current_camera_pixels": True})]
+    )
+    assert "directive" not in handoff(pos) and "Check clearance" not in pos.runtime_context()
+    assert pos.executor_state()["decision"]["unreviewed_images"] == ["obs-2-image-0"]
+    assert pos.decision_context()["historical_directive"]["next_step"] == "Check clearance"
+    review["directive"].update(goal_id="place", next_step="Check placement area")
+    pos.before_request(Script(state, review))
+    pos.after_cell("photo", [], tool_name="openvl_view")
+    assert pos.executor_state()["decision"]["goal"]["id"] == "place"
+    pos.begin_cell()
+    assert pos.active == "place"
+
+
+def test_adaptive_rejected_review_retains_question_after_malformed_repair(pos):
+    pos.adaptive = True
+    rejected = audit(False)
+    rejected["issues"] = ["Identity not supported by this image"]
+    pos.before_request(Script(candidate(), rejected, {"malformed": True}))
+    decision = pos.executor_state()["decision"]
+    assert decision["unverified_review_concern"]["issues"] == rejected["issues"]
+    assert decision["goal"]["id"] == "task-root" and not pos.revision
+    assert "Pick the block" not in pos.runtime_context() and "block" not in json.dumps(decision)
+    pos.after_cell("fresh", [{"name": "look"}])
+    assert pos.executor_state()["decision"]["unverified_review_concern"]["newer_feedback"]
+    pos.before_request(Script(candidate(), audit()))
+    assert "unverified_review_concern" not in pos.executor_state()["decision"]
+
+
+def test_adaptive_review_sees_only_attached_images_and_no_measurement_as_completion_proof(pos):
+    pos.adaptive = True
+    pos.options["max_images"] = 1
+    pos.begin_cell({"expected": "Geometry identifies candidate"})
+    pos.after_cell(
+        "estimate",
+        [{"name": "measure", "summary": {"id": 2, "found": True}}, {"name": "look"}],
+        [("wrist", b"wrist", {"call": 1, "current_camera_pixels": True})],
+    )
+    pos.request_finish({"status": "success", "summary": "done"})
+    script = Script(None)
+    pos.before_request(script)
+    decision = script.calls[0]["payload"]["decision"]
+    assert decision["unreviewed_images"] == ["obs-1-image-0"]
+    assert "executor_intent" not in decision and "unreviewed_measurement" not in decision
+
+
+@pytest.mark.parametrize("native,linked", [(True, False), (False, True), (True, True)])
+def test_measurement_requires_native_and_latest_link_freshness(pos, native, linked):
+    pos.adaptive = True
+    record = {
+        "name": "measure",
+        "summary": {"id": 7, "found": True, "current_at_measurement": native, "center_xyz": [0, 0, 0.8]},
+    }
+    links = [{"instance_id": 7, "current_eligible": not linked}, {"instance_id": 7, "current_eligible": linked}]
+    pos.after_cell("measure", [record], visual={"measurement_evidence": links})
+    report = handoff(pos)["latest_measurement"]
+    assert report["current_eligible"] is (native and linked)
+    assert ("center_xyz" in report) is (native and linked)
+    assert ("unreviewed_measurement" in pos.executor_state()["decision"]) is (native and linked)

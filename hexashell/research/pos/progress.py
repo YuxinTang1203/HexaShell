@@ -285,6 +285,9 @@ class ProgressLite(BeliefMemory):
     def _eligible_goals(self):
         return {"task-root": self.task, **{g["id"]: g["target"] for g in self.belief["achievement"]}}
 
+    def _default_goal(self, eligible):
+        return self.active if self.active in eligible else (self.directive or {}).get("goal_id")
+
     def _validate_step(self, raw):
         warnings = []
 
@@ -297,7 +300,7 @@ class ProgressLite(BeliefMemory):
             note("invalid_metadata_object")
             raw = {}
         eligible = self._eligible_goals()
-        fallback = self.active if self.active in eligible else (self.directive or {}).get("goal_id")
+        fallback = self._default_goal(eligible)
         if fallback not in eligible:
             fallback = "task-root"
         goal = raw.get("goal", fallback)

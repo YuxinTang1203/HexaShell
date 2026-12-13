@@ -6,12 +6,20 @@ OpenVL visual evidence
   numbered candidate masks sorted left to right. Zoom_In_Tool(binding_id,
   candidate_number) shows detail. Recall_Images(image_ids) compares up to four
   archived pictures. Crops, annotations and recalled pixels retain capture time.
-* robot.measure(text) checks candidate ambiguity first. On PerceptionChoiceRequired
+* After grounding, select the intended mask with robot.locate_candidate(binding_id, n).
+  Repeating its text query can choose a different object. robot.measure(text)
+  checks candidate ambiguity first. On PerceptionChoiceRequired
   inspect the numbered image, then use o = robot.locate_candidate(binding_id, n)
   with its one-based number. This measures that mask and returns a native Thing.
   robot.find returns a native score-ordered list. Its indices are NOT OpenVL numbers.
   A mask is a hypothesis. Inspect found, geometry and uncertainty before acting.
   Never replay earlier actions in a stopped cell.
+* Keep the returned Thing o. After a viewpoint change, refresh with
+  o = robot.measure(o, cams='auto') and check o.found and o.views. Pass a Thing,
+  not an integer id. To recover a saved id, use next(t for t in robot.things
+  if t.id == saved_id). The list is zero-based and its indices are not ids.
+  A refresh may revise the geometry. If the match is uncertain, inspect the
+  new masks. An old binding or a shared label cannot prove current identity.
 * robot.visual_candidate(binding_id, n) returns an interior pixel in the original
   current view. Use robot.to_world(p['camera'], (p['col'], p['row'])) and check
   the surface. robot.visual_project(image_id, row, col, plane_z) returns xyz_m and
@@ -19,7 +27,8 @@ OpenVL visual evidence
   Reacquire after motion. No image, projection or motion proves contact or success.
 * robot.visual_data(binding_id) copies raw pred_boxes, pred_scores and COCO
   pred_masks. robot.visual_find(kind=None, tool=None, cell=None, call_index=None,
-  limit=10) and robot.visual_context(reference, limit=10) query public history.
+  limit=10) and robot.visual_context(reference, limit=10) query public history,
+  including measurement_id and prior_measurement_id links.
   Historical links identify provenance only. They never refresh geometry.
 """
 

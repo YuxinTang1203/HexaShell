@@ -11,6 +11,7 @@ from ..robot.results import Both, Thing
 from ..runtime.episode import _clip
 from ..vision.overlay import jpeg
 from ..xpl.session import RoboDojoSession
+from .execution import ExecutionFeedback
 from .maintenance import Maintenance
 
 
@@ -135,6 +136,7 @@ class Research:
                         entry.update(current_eligible=False, timing="lagged initial frame")
                         entry["capture_source"]["current_at_delivery"] = False
         self.maintenance = Maintenance(ep, self.pos)
+        self.execution = ExecutionFeedback() if self.maintenance.adaptive else None
         self.log(dict(kind="research_initialized", modules=sorted(selected), motion=s.motion))
 
     def before_request(self, messages):
@@ -151,9 +153,12 @@ class Research:
             self.gaph_stats["hints"] += len(hints)
             self.measured.clear()
         if self.pos:
-            self.maintenance.run()
+            signal = self.execution.signal if self.execution else None
+            self.maintenance.run(signal=signal, hints=hints)
             # Replace the current view instead of accumulating full belief snapshots in history.
             state = self.pos.executor_state()
+            if signal:
+                state["execution_feedback"] = signal
             if hints:
                 state["grasp_guidance"] = hints
             if self.maintenance.limit:
@@ -205,6 +210,7 @@ class Research:
                 snap = session.host.snap
                 record["summary"]["current_at_measurement"] = bool(
                     value.found and not snap.pictures_behind and value.seq == snap.seq and value.step == snap.step
+                    and all(mask.seq == snap.seq for mask in value.masks.values())
                 )
             return value
         except CallFailed as exc:
@@ -238,6 +244,8 @@ class Research:
                 except ValueError as exc:
                     return str(exc)
                 if not immediate:
+                    if self.execution:
+                        self.execution.signal = None
                     if self.pos.adaptive and not self.pos.has_current_image():
                         self.pos.cancel_finish("Show a current raw camera view with robot.look() after motion.")
                     elif not self.maintenance.run(final=True):
@@ -289,6 +297,7 @@ class Research:
                     if not ctx.get("current_camera_pixels") or ctx.get("pictures_behind", 0):
                         source["current_at_delivery"] = False
                 delivered.append((pic.caption, pic.data, source))
+            start = len(self.pos.records)
             progress = self.pos.after_cell(
                 _clip(text),
                 self.records,
@@ -297,6 +306,10 @@ class Research:
                 visual=packet,
                 tool_name=name,
             )
+            if self.execution:
+                signal = self.execution.observe(self.pos, self.pos.records[start:], len(delivered), name, args)
+                if signal:
+                    self.log(dict(kind="execution_pattern", sequence=self.pos.sequence, **signal))
             text = _clip(text) + "\n" + progress
         self.log(
             dict(
@@ -316,6 +329,8 @@ class Research:
             result["gaph"] = dict(self.gaph_stats)
         if self.visual:
             result["openvl"] = self.visual.summary()
+        if self.execution:
+            result["execution_patterns"] = dict(self.execution.counts)
         if self.pos:
             result["pos"] = dict(
                 revision=self.pos.revision,

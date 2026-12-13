@@ -449,3 +449,108 @@ def test_small_budget_skips_routine_review_but_can_finish(run):
     schedules = [e for e in events if e["kind"] == "pos_schedule"]
     assert any(e["event"] == "observation_stall" and not e["admitted"] for e in schedules)
     assert [e["event"] for e in schedules if e["admitted"]] == ["completion_request"]
+
+
+def test_first_measurement_informs_review_and_same_instance_geometry(run):
+    pytest.importorskip("openvlharness")
+    result, asked, events, _ = run([
+        [fakes.python_call("o = robot.measure('red block'); assert o.found")],
+        submit(candidate()), submit(audit()),
+        [fakes.python_call("""
+p = robot.fast_grasp(o)
+w = robot.agp(o)
+print(w.grip_section())
+refreshed = robot.measure(o)
+assert refreshed.id == o.id and refreshed.found
+try:
+    w.grip_section()
+except (ValueError, RobotError):
+    pass
+else:
+    raise AssertionError('old workspace was reused')
+""")],
+        [fakes.finish_call()],
+    ], research_max_requests=32)
+    assert [e["event"] for e in events if e["kind"] == "pos_schedule" and e["admitted"]] == ["first_measurement"]
+    for tools, messages in asked[1:3]:
+        assert tools == ["submit_harness_state"]
+        payload = json.loads(messages[1]["content"][0]["text"].split("\nAttached image")[0])
+        assert payload["grasp_guidance"] and payload["openvl_pos_handoff"]["recent_packets"]
+    assert "Pick the block" in str(asked[3][1])
+    links = [m for e in events if e["kind"] == "research_tool" for m in e["packet"].get("measurement_evidence", [])]
+    assert links[-1]["selection"] == "remeasure"
+    assert links[-1]["prior_measurement_id"] == links[0]["measurement_id"]
+    assert links[-1]["current_eligible"]
+    assert result["step"] == 0 and result["research"]["maintenance_calls"] == 2
+
+
+def test_stale_same_reply_measurement_does_not_schedule_review(run):
+    pytest.importorskip("openvlharness")
+    result, _, events, _ = run([
+        [fakes.python_call("o = robot.measure('red block'); assert o.found"), fakes.python_call("robot.wait(1)")],
+        [fakes.finish_call()],
+    ], research_max_requests=32)
+    assert result["research"]["maintenance_calls"] == 0
+    assert not any(e["kind"] == "gaph_hint" for e in events)
+
+
+def test_repeated_pixels_inform_next_decision_even_without_maintenance_budget(run):
+    result, asked, events, _ = run(
+        [[fakes.python_call("robot.look('head')")] for _ in range(3)]
+        + [[fakes.python_call("robot.wait(1)")], [fakes.finish_call()]],
+        "pos", research_max_requests=9,
+    )
+    assert result["research"]["execution_patterns"] == {"observation_cycle": 1}
+    assert result["research"]["maintenance_calls"] == 0
+    assert "observation_cycle" in str(asked[3][1]) and "observation_cycle" not in str(asked[4][1])
+    pattern, = [e for e in events if e["kind"] == "execution_pattern"]
+    assert pattern["observations"] == ["obs-1", "obs-2", "obs-3"]
+    assert result["research"]["pos"]["revision"] == 0 and result["step"] == 1
+
+
+def test_mixed_age_measurement_is_not_actionable_for_any_module(run):
+    pytest.importorskip("openvlharness")
+    result, _, events, _ = run([
+        [fakes.python_call("""
+old = robot.find("left_wrist", "red block")[0]
+robot.wait(1)
+fresh = robot.find("head", "red block")[0]
+o = robot.measure([fresh, old])
+assert o.found and len(o.views) == 2
+for plan in (robot.fast_grasp, robot.agp):
+    try:
+        plan(o)
+    except ValueError as exc:
+        assert "Measure" in str(exc)
+    else:
+        raise AssertionError("accepted mixed-age masks")
+""")], [fakes.finish_call()],
+    ], research_max_requests=32)
+    last = [e["context"] for e in events if e["kind"] == "research_context"][-1]
+    state, public = last.split("\nCOMPOSITE_HANDOFF\n")
+    assert "grasp_guidance" not in state
+    assert not json.loads(public)["latest_measurement"]["current_eligible"]
+    assert result["research"]["maintenance_calls"] == 0
+
+
+def test_observation_pattern_is_review_input_not_completion_evidence(run):
+    result, asked, events, _ = run(
+        [[fakes.python_call("robot.look('head')")] for _ in range(3)]
+        + [submit(candidate()), submit(audit()), [fakes.finish_call("success")],
+           submit(candidate("obs-3-image-0")), submit(final_review("obs-3-image-0"))],
+        "pos", research_max_requests=32,
+    )
+    assert result["finish"]["status"] == "success"
+    assert [e["event"] for e in events if e["kind"] == "pos_schedule" and e["admitted"]] == [
+        "observation_cycle", "completion_request",
+    ]
+    for i in (3, 4, 6, 7):
+        tools, messages = asked[i]
+        assert tools == ["submit_harness_state"]
+        payload = json.loads(messages[1]["content"][0]["text"].split("\nAttached image")[0])
+        if i < 6:
+            assert payload["execution_feedback"]["observations"] == ["obs-1", "obs-2", "obs-3"]
+        else:
+            assert "execution_feedback" not in payload and "grasp_guidance" not in payload
+            assert "unreviewed_measurement" not in payload["decision"]
+    assert result["research"]["proactive_attempts"] == 2

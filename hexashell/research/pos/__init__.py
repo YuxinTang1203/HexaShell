@@ -70,6 +70,10 @@ class Pos(ProgressLite):
         self.last_failure_sequence = None
         self.committed_sequence = None
         self.committed_epoch = None
+        self.review_goal = None
+        self.attempt_revision = None
+        self.last_intent = None
+        self.review_concern = None
         self._log("composition_initialized", visual=visual, options=self.options)
 
     def prompt(self):
@@ -101,16 +105,115 @@ assumptions, preserve source IDs and inspect missing values before numerical cal
             text += """
 Local progress and evidence update after each tool. Start from the task and images.
 Use task-root until a reviewed subgoal is available. An independent review may run
-after failures or stalled progress. Do not wait for it. Use fresh action feedback.
+after a current measurement, failure or stalled progress. Use fresh action feedback.
+Read decision with belief. Compare the open goal and knowledge gaps with newer
+results before choosing an action. Check the previous expectation against what
+actually happened. Treat intent and reviewer concerns as questions, never as
+evidence. If a critical fact is still missing, target that fact in your next
+observation. A newer result supersedes any previous next-step advice.
 """
         return text
 
     def has_current_image(self):
         return any(
-            item["type"] == "image" and item["motion_epoch"] == self.motion_epoch
-            and item.get("current_eligible") and ref in self.image_bytes
+            item["type"] == "image"
+            and item["motion_epoch"] == self.motion_epoch
+            and item.get("current_eligible")
+            and ref in self.image_bytes
             for ref, item in self.evidence.items()
         )
+
+    def _default_goal(self, eligible):
+        if not self.adaptive:
+            return super()._default_goal(eligible)
+        # Keep the previous attempt in self.active for outcome attribution.
+        # A new review can redirect the next attempt without rewriting history.
+        if self.committed_sequence is None:
+            return "task-root"
+        if self.attempt_revision == self.revision and self.active in eligible and self.active != "task-root":
+            return self.active
+        if self.review_goal in eligible:
+            return self.review_goal
+        gap = self.belief["active_gap"]
+        if gap and gap["type"] == "achievement" and gap["id"] in eligible:
+            return gap["id"]
+        return next((row["id"] for row in self.belief["achievement"]), "task-root")
+
+    def begin_cell(self, step=None):
+        super().begin_cell(step)
+        if self.adaptive:
+            self.attempt_revision = self.revision
+            # Preserve explicit intent only. The normalised step also contains
+            # defaults copied from the previous directive.
+            self.last_intent = None
+            if isinstance(step, dict):
+                intent = {
+                    key: self.current_step[key]
+                    for key in ("expected", "missing")
+                    if isinstance(step.get(key), str) and step[key].strip()
+                }
+                if intent:
+                    self.last_intent = {
+                        "goal": self.current_step["goal"],
+                        "for_sequence": self.sequence + 1,
+                        **intent,
+                    }
+
+    def _decision(self, *, final=False, shown=None):
+        """Link the last accepted gaps to public observations without inferring their meaning."""
+        eligible = self._eligible_goals()
+        goal = self._default_goal(eligible)
+        decision = {
+            "reviewed_through": self.committed_sequence,
+            "goal": {"id": goal, "target": eligible[goal][:240]},
+            "open_goals": [row["id"] for row in self.belief["achievement"]] if self.revision else [goal],
+            "motion_epoch": self.motion_epoch,
+        }
+        gap = self.belief["active_gap"]
+        if gap and gap["type"] == "epistemic":
+            decision["reviewed_question"] = next(
+                row["target"] for row in self.belief["epistemic"] if row["id"] == gap["id"]
+            )
+        if self.review_concern:
+            decision["unverified_review_concern"] = {
+                **copy.deepcopy(self.review_concern),
+                "newer_feedback": self.review_concern["sequence"] != self.sequence,
+            }
+        if not final and self.last_intent and self.last_intent["goal"] == goal:
+            decision["executor_intent"] = copy.deepcopy(self.last_intent)
+        # pending is consumed during a maintenance call. Use registered source
+        # times so repair and review still see the same delta as the executor.
+        if self.committed_sequence != self.sequence:
+            sources = {}
+            for ref, entry in reversed(self.evidence.items()):
+                if self.committed_sequence is not None and entry["sequence"] <= self.committed_sequence:
+                    break
+                if entry["motion_epoch"] != self.motion_epoch:
+                    break
+                if entry["type"] == "image":
+                    if (
+                        entry["current_eligible"]
+                        and ref in self.image_bytes
+                        and (shown is None or ref in shown)
+                    ):
+                        sources.setdefault(entry["label"][:64], ref)
+                elif entry["sequence"] == self.sequence:
+                    decision["latest_result"] = ref
+            decision["unreviewed_images"] = list(sources.values())[:4]
+            for key, record in (
+                ("motion", self.recent_actions[-1] if self.recent_actions else None),
+                ("measurement", None if final else self.latest_measurement),
+            ):
+                if not record or record["motion_epoch"] != self.motion_epoch:
+                    continue
+                entry = self.evidence.get(record["evidence_id"])
+                if (
+                    entry
+                    and record.get("current_eligible", True)
+                    and (self.committed_sequence is None or entry["sequence"] > self.committed_sequence)
+                ):
+                    decision["unreviewed_" + key] = record["evidence_id"]
+        return decision
 
     def executor_state(self):
         state = self.context()
@@ -118,6 +221,7 @@ after failures or stalled progress. Do not wait for it. Use fresh action feedbac
             # The full delivery ledger is for the reviewer. Its IDs alone do
             # not establish a fact, and grow with every observation.
             state.pop("evidence_review", None)
+            state["decision"] = self._decision()
             if not self.revision and self.last_status == "uninitialized":
                 state["status"] = "local_tracking"
         return state
@@ -126,12 +230,21 @@ after failures or stalled progress. Do not wait for it. Use fresh action feedbac
         if not self.pending:
             return ""
         revision = self.revision
+        if self.adaptive:
+            self.directive = None
 
         def contract_call(**kwargs):
             # The tool already carries the entire schema. Keep its cross-array
             # constraint explicit without rendering a second schema in prose.
             if self.adaptive:
+                shown = kwargs["payload"]["evidence_delivery"]["attached_image_ids"]
+                kwargs["payload"] = {
+                    **kwargs["payload"],
+                    "decision": self._decision(final=self.finish_requested, shown=shown),
+                }
                 kwargs["prompt"] += (
+                    "\nDecision references link to delivered evidence only. Intent and reviewer concerns are "
+                    "unverified. Reconcile the previous gaps with the actual observations."
                     f"\nTotal world records <= {self.options['max_records']}. Use the tool schema. "
                     "Prefer a few short task-relevant facts, gaps and evidence IDs. "
                     "Keep every unresolved obligation. Omit background objects."
@@ -165,6 +278,9 @@ after failures or stalled progress. Do not wait for it. Use fresh action feedbac
         if self.revision > revision:
             self.committed_sequence = self.sequence
             self.committed_epoch = self.motion_epoch
+            if self.adaptive:
+                self.last_intent = None
+                self.review_goal = (self.directive or {}).get("goal_id")
         return context
 
     def response_contract(self, role):
@@ -212,6 +328,20 @@ after failures or stalled progress. Do not wait for it. Use fresh action feedbac
             self.directive_epoch = self.motion_epoch
             self.directive_revision = self.revision
             self.last_audited_directive = copy.deepcopy(data.get("directive"))
+        if self.adaptive and event == "audit_rejected":
+            audit = data.get("audit")
+            if (
+                isinstance(audit, dict)
+                and audit.get("accepted") is False
+                and not self._protocol_issues(audit, "pos_sentinel")
+            ):
+                # A malformed repair must not bury the independent reviewer's
+                # concern. Never publish the rejected proposal or directive.
+                self.review_concern = {
+                    "sequence": self.sequence,
+                    "motion_epoch": self.motion_epoch,
+                    "issues": [str(issue)[:300] for issue in audit["issues"][:2]],
+                }
         if event in {"committed", "maintenance_degraded"}:
             audit = data.get("audit") or {}
             issues = (audit.get("issues") if event == "committed" else data.get("issues")) or []
@@ -227,28 +357,34 @@ after failures or stalled progress. Do not wait for it. Use fresh action feedbac
 
             if event == "committed":
                 self.committed_review_feedback = copy.deepcopy(self.review_feedback)
+                self.review_concern = None
 
     def _feedback(self, result, records):
         # Motion is already recorded by the original PoS before this method.
         # Retain the auditor's output, but stop presenting it as the NEXT action.
-        if self.directive is not None and self.directive_epoch != self.motion_epoch:
+        moved = self.directive_epoch != self.motion_epoch
+        if self.directive is not None and (
+            moved or (self.adaptive and self.directive_sequence != self.sequence)
+        ):
             self.last_audited_directive = copy.deepcopy(self.directive)
             self.directive = None
             self._log(
                 "directive_archived",
                 source_epoch=self.directive_epoch,
                 current_epoch=self.motion_epoch,
-                reason="new_motion_feedback",
+                reason="new_motion_feedback" if moved else "new_observation",
             )
         feedback = super()._feedback(result, records)
         feedback["historical_controller_directive"] = (
-            copy.deepcopy(self.last_audited_directive) if self.directive_epoch != self.motion_epoch else None
+            copy.deepcopy(self.last_audited_directive)
+            if moved or (self.adaptive and not self.directive)
+            else None
         )
         feedback["controller_directive_source"] = {
             "sequence": self.directive_sequence,
             "motion_epoch": self.directive_epoch,
             "revision": self.directive_revision,
-            "applicable_to_current_epoch": self.directive_epoch == self.motion_epoch,
+            "applicable_to_current_epoch": not moved and (not self.adaptive or bool(self.directive)),
         }
         return feedback
 
@@ -279,7 +415,7 @@ after failures or stalled progress. Do not wait for it. Use fresh action feedbac
             "decision_critical_missing": copy.deepcopy(self.belief["epistemic"]),
             "directive": copy.deepcopy(self.directive) if self.directive_epoch == self.motion_epoch else None,
             "historical_directive": copy.deepcopy(self.last_audited_directive)
-            if self.directive_epoch != self.motion_epoch
+            if self.directive_epoch != self.motion_epoch or (self.adaptive and not self.directive)
             else None,
             "directive_source": {
                 "sequence": self.directive_sequence,
@@ -378,6 +514,11 @@ after failures or stalled progress. Do not wait for it. Use fresh action feedbac
                 "task_progress",
             )
         }
+        if self.adaptive:
+            progress = handoff["task_progress"]
+            progress["last_executor_goal"] = progress.pop("active")
+            eligible = self._eligible_goals()
+            progress["subgoals"] = {k: v for k, v in progress["subgoals"].items() if k in eligible}
         if self.committed_sequence is None:
             handoff["update"] = "No audit committed yet. Use public evidence."
         elif self.committed_sequence != self.sequence:
@@ -456,8 +597,9 @@ after failures or stalled progress. Do not wait for it. Use fresh action feedbac
                 m for m in visual.get("measurement_evidence", []) if m.get("instance_id") == summary.get("id")
             ]
             if "current_at_measurement" in summary:
-                eligible = eligible and summary["current_at_measurement"]
-            elif links:
+                eligible = eligible and summary["current_at_measurement"] is True
+            # A successful native lookup cannot refresh an older OpenVL mask.
+            if links:
                 eligible = eligible and links[-1].get("current_eligible") is True
             self.latest_measurement = {
                 "call": record.index,
@@ -509,6 +651,8 @@ after failures or stalled progress. Do not wait for it. Use fresh action feedbac
         self.records.extend(trace)
         records = trace
         self.sequence += 1
+        if self.last_intent and self.last_intent["for_sequence"] != self.sequence:
+            self.last_intent = None
         moved = any(r.stateful for r in records)
         if moved:
             self.motion_epoch += 1

@@ -138,6 +138,7 @@ class Maintenance:
         self.proactive = False
         self.follow = 0
         self.last_review_turn = 0
+        self.review_input = {}
         self.attempts = self.calls = self.rounds = 0
         self.usage = dict.fromkeys(episode.tokens, 0)
         self.reserve = 0
@@ -176,7 +177,7 @@ class Maintenance:
             return self.proactive_attempts + count <= self.proactive_limit
         return True
 
-    def _trigger(self):
+    def _trigger(self, signal=None):
         """Use driver feedback and elapsed executor turns, not the number of tool calls."""
         pos = self.pos
         turns = self.ep.turns - self.last_review_turn
@@ -185,18 +186,27 @@ class Maintenance:
         failure = (pos.latest_feedback or {}).get("last_failure") or {}
         if failure.get("type") in ("dropped", "empty_grasp"):
             return failure["type"]
+        if signal:
+            return signal["pattern"]
         if pos.failure_streak >= 2:
             # A negative feasibility preview may be intentional exploration.
             index = failure.get("call")
             if index is None or not pos.records[index].kwargs.get("dry_run"):
                 return "repeated_failure"
+        # Base the first review on the first usable target estimate. A new
+        # motion in the same reply invalidates even a successful measurement.
+        if not self.rounds:
+            estimate = pos.latest_measurement or {}
+            if (estimate.get("current_eligible") and estimate.get("motion_epoch") == pos.motion_epoch
+                    and estimate.get("evidence_id") in pos.pending and estimate.get("center_xyz") is not None):
+                return "first_measurement"
         if min(pos.no_execution_cells, turns) >= 6:
             return "observation_stall"
         if turns >= 12:
             return "long_interval"
         return None
 
-    def run(self, *, final=False):
+    def run(self, *, final=False, signal=None, hints=()):
         if not self.pos or not self.budget:
             return False
         ep = self.ep
@@ -211,7 +221,7 @@ class Maintenance:
             minimum=2 * self.stage,
         )
         routine = self.adaptive and not final
-        reason = self._trigger() if routine else plan["trigger"]
+        reason = self._trigger(signal) if routine else plan["trigger"]
         # The next execution request and a possible final chain stay available.
         planner = 0 if final else (3 if routine else 1)
         reserve_time = 2 * self.stage if routine else 0
@@ -228,12 +238,18 @@ class Maintenance:
         self.planner = planner
         self.proactive = routine
         self.last_review_turn = ep.turns
+        if routine:
+            if signal:
+                self.review_input["execution_feedback"] = signal
+            if hints:
+                self.review_input["grasp_guidance"] = hints
         try:
             self.pos.before_request(self._ask)
             self.rounds += 1
             return True
         finally:
             self.proactive = False
+            self.review_input.clear()
             self.spent += time.monotonic() - start
             self.log(dict(kind="pos_budget", spent_s=self.spent, calls=self.calls, allowance_s=allowance))
 
@@ -270,6 +286,11 @@ class Maintenance:
         if self.adaptive:
             prompt += " available_evidence lists only IDs not already in new_evidence or referenced_evidence."
             payload = compact_evidence(payload)
+            if self.review_input:
+                payload.update(self.review_input)
+                prompt += (" Grasp suggestions and execution patterns are advisory, never physical evidence. "
+                           "Choose the next step for the active gap. Preserve uncertainty about target identity "
+                           "or support when only an estimate is available. Use only available robot methods.")
         messages = messages_for(prompt, payload, images)
         self.follow = follow
         self.reserve = follow + self.planner
