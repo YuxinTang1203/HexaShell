@@ -11,19 +11,22 @@ import weakref
 
 from ...robot.results import Thing
 
-
 GUIDE = """
-Optional GAPH tools use the latest successful robot.measure result o. Neither moves the robot.
-p=robot.fast_grasp(o) returns one editable, unchecked top grip or None. Inspect it.
-You can preview robot.goto(**p['pregrasp'], dry_run=True). If appropriate, use
-robot.goto(**p['pregrasp']) and, after checking arrival, robot.goto(**p['contact']).
-Close and lift with the normal driver. The plan is a copy and can become stale.
-w=robot.agp(o) opens calibrated geometry even without Fast. Inspect w.cameras,
-w.mask(cam), w.pixels(cam), w.pairs. AGP pixels use (row,column), the reverse of
-robot's (x,y). w.on_plane(cam,rc,z) at an assumed height and
-w.triangulate(pair_id,rc_a,rc_b) on corresponding points return arrays ['xyz']
-and ['valid']. Use valid world points (m) with w.project, w.fit_axis, w.fit_plane,
-w.extent or w.slice_points. After moving or remeasuring, check identity and reopen w.
+For a pickup, consider Fast before hand-writing a grip. With the current measured Thing o,
+p=robot.fast_grasp(o) gives one editable vertical grip or None (missing geometry or yaw).
+Both GAPH helpers are optional and read-only. Inspect p before using it. For each leg,
+print(robot.goto(**p['pregrasp'], dry_run=True)) or, from the pregrasp, preview p['contact'].
+Check Move.reached, notes and alternatives. A preview only checks from the current pose.
+Use robot.goto(**p['pregrasp']) if suitable. Check actual arrival, identity and clearance
+before robot.goto(**p['contact']). Keep the support clearance when editing a grip,
+especially for thin objects. Remeasure and refresh the plan if the target may have moved.
+After closing, keep the actual wrist heading if the driver flipped it. Preview the lift.
+When the box is too wide, ambiguous or lacks yaw, consider inspecting a local grip using
+w=robot.agp(o). Inspect w.cameras, w.mask(cam), w.pixels(cam), w.pairs. AGP pixels are
+(row,column), the reverse of robot's (x,y). w.on_plane(cam,rc,z) assumes a height.
+w.triangulate(pair_id,rc_a,rc_b) requires corresponding points. Both return ['xyz'] and
+['valid']. Use valid world points (m) with w.project, w.fit_axis, w.fit_plane, w.extent
+or w.slice_points. Motion or new measurements invalidate w. A plan is a static copy.
 """
 
 
@@ -62,25 +65,71 @@ class Gaph:
             raise ValueError("Pass a measured Thing or its id")
         thing = next((t for t in self.host.scene.things() if str(t.id) == str(identity)), None)
         snap = self.host.snap
-        if (thing is None or not thing.found or getattr(snap, "pictures_behind", 0) or thing.step != snap.step or thing.seq != snap.seq
+        if (thing is None or not thing.found or getattr(snap, "pictures_behind", 0)
+                or thing.step != snap.step or thing.seq != snap.seq
                 or (thing.id in self._failed and self._failed[thing.id]() is thing)):
             raise ValueError("Measure this instance in the current view first")
         return thing
+
+    def is_current(self, thing):
+        """True only for the actual, still-current Scene measurement, including same-step renewals."""
+        if not isinstance(thing, Thing):
+            return False
+        try:
+            return self._current(thing.id) is thing
+        except ValueError:
+            return False
+
+    def _geometry(self, thing):
+        """Minimal Fast heights in metres, also respecting this rig's fingertip clearance."""
+        from ...motion.ik import lowest_z
+        from ...motion.pose import rotation_of
+
+        rig = self.host.rig
+        center, top, yaw = thing.center_xyz, thing.top, thing.grip_yaw
+        support = thing.on_z if thing.on_z is not None else rig.table_z
+        if (center is None or len(center) != 3 or top is None or yaw is None
+                or not all(map(math.isfinite, (*center, top, yaw, support)))):
+            return None
+        support = max(rig.table_z, support)
+        if top <= support:
+            return None
+        floor = max(support + .015, lowest_z(rotation_of(90., yaw, 0.), rig))
+        contact_z = max(top - .020, floor)
+        if contact_z >= top + .090:
+            return None
+        return center[0], center[1], top + .090, contact_z, yaw
+
+    def hint(self, thing):
+        """Short, advisory feedback derived only from the current public Thing and the rig."""
+        if not self.is_current(thing):
+            return ""
+        identity = thing.id
+        width = thing.size[1] if thing.size is not None else None
+        wide = width is not None and width > self.host.rig.gripper.open_gap_m
+        local = f"Consider robot.agp({identity}) for a local grip."
+        if self._geometry(thing) is None:
+            missing = thing.grip_yaw is None or not math.isfinite(thing.grip_yaw)
+            reason = "no grip yaw" if missing else "incomplete or inconsistent geometry"
+            return f"Thing#{identity}: Fast unavailable ({reason}). {local}"
+        if wide:
+            return f"Thing#{identity}: measured width exceeds the open gripper. {local}"
+        return (f"Thing#{identity}: optional p=robot.fast_grasp({identity}). If p, preview "
+                "robot.goto(**p['pregrasp'], dry_run=True). Keep contact above the support.")
 
     def _fast(self, identity, *, arm=None):
         thing = self._current(identity)
         if arm is not None and arm not in self.host.rig.arms:
             raise ValueError("arm must be left or right")
-        center, top, yaw = thing.center_xyz, thing.top, thing.grip_yaw
-        base = self.host.rig.table_z
+        geometry = self._geometry(thing)
         plan = None
-        if (center is not None and top is not None and yaw is not None
-                and all(map(math.isfinite, (*center, top, yaw)))):
-            support = max(base, thing.on_z or base)
-            x, y = center[:2]
+        if geometry:
+            x, y, pre_z, contact_z, yaw = geometry
+            # RoboDojo places the left base at negative world x and the right at positive x.
+            # Leave roll unspecified so Driver v2 can use its symmetric wrist alternative.
             params = dict(arm=arm or ("left" if x < 0 else "right"), pitch=90., yaw=yaw, grip="open")
-            plan = dict(pregrasp=dict(**params, xyz=[x, y, top + .090]),
-                        contact=dict(**params, xyz=[x, y, max(top - .020, support + .015)], path="line"))
+            plan = dict(pregrasp=dict(**params, xyz=[x, y, pre_z]),
+                        contact=dict(**params, xyz=[x, y, contact_z], path="line"))
         self.log(dict(kind="minimal_fast", instance_id=str(thing.id), step=thing.step, plan=plan))
         return plan
 

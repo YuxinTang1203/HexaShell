@@ -361,3 +361,115 @@ def test_review_caveat_retained_on_subsequent_gateway_error(pos):
     assert snapshot["last_committed_review"]["issues"] == reviewed["issues"]
     snapshot["last_committed_review"]["issues"].clear()
     assert pos.decision_context()["last_committed_review"]["issues"]
+
+
+def handoff(pos):
+    return json.loads(pos.runtime_context().split("\n", 1)[1])
+
+
+def test_executor_tracks_source_bound_measurements_without_rewriting_belief(pos):
+    pos.before_request(Script(candidate(), audit()))
+    prior = copy.deepcopy(pos.belief)
+    report = {
+        "name": "openvl_locate_candidate",
+        "summary": {
+            "id": 1,
+            "found": True,
+            "center_xyz": [0, 0, 0.8],
+            "size": [0.04, 0.03, 0.02],
+            "warning": "one camera",
+        },
+    }
+    link = {
+        "measurement_id": "measure_10",
+        "instance_id": 1,
+        "candidate_number": 2,
+        "binding_id": "red",
+        "source_image_id": "frame_7",
+        "current_eligible": True,
+        "found": True,
+    }
+    pos.after_cell("selected", [report], visual={"measurement_evidence": [link]})
+    view = handoff(pos)
+    assert view["latest_measurement"]["current_eligible"]
+    assert view["latest_measurement"]["warning"] == "one camera"
+    assert view["openvl_pos_handoff"]["recent_packets"][0]["measurement_evidence"] == [link]
+    assert not pos.delivered_image_calls and pos.belief == prior
+    # A second measurement at the same simulation step supersedes the first.
+    second = dict(link, measurement_id="measure_11", selection="mask")
+    pos.after_cell("remeasured", [report], visual={"measurement_evidence": [second]})
+    for _ in range(5):
+        pos.after_cell("bad code", [], visual={"error": "TypeError"}, error="TypeError")
+    packets = pos.visual_handoff()["recent_packets"]
+    assert [p["measurement_evidence"][0]["current_eligible"] for p in packets] == [False, True]
+    assert link["current_eligible"] and "obs-1" in pos.evidence
+    pos.after_cell("move", [{"name": "goto", "stateful": True, "summary": {"reached": True, "steps_used": 1}}])
+    view = handoff(pos)
+    assert "historical_directive" not in view and "directive" not in view
+    assert "unfinished_goals" not in view and view["latest_motion"]["evidence_id"] == "obs-8"
+    assert not view["latest_measurement"]["current_eligible"] and "center_xyz" not in view["latest_measurement"]
+    assert all(
+        not p["measurement_evidence"][0]["current_eligible"] for p in pos.visual_handoff()["recent_packets"]
+    )
+    assert not view["openvl_pos_handoff"]["recent_packets"]
+
+
+def test_measurement_freshness_obeys_call_order_and_new_failures(pos):
+    measure = {"name": "measure", "summary": {"id": 3, "found": True, "center_xyz": [0, 0, 0.8]}}
+    move = {"name": "goto", "stateful": True, "summary": {"steps_used": 1, "reached": True}}
+    pos.after_cell("before", [measure, move])
+    assert not handoff(pos)["latest_measurement"]["current_eligible"]
+    pos.after_cell("after", [move, measure])
+    assert handoff(pos)["latest_measurement"]["current_eligible"]
+    pos.after_cell("lost", [{"name": "measure", "summary": {"found": False}}])
+    latest = handoff(pos)["latest_measurement"]
+    assert not latest["found"] and "center_xyz" not in latest
+
+
+def test_preserves_grip_report_as_historical_after_transport(pos):
+    grip = {
+        "name": "gripper",
+        "stateful": True,
+        "kwargs": {"opening": "close"},
+        "summary": {"holding": True, "steps_used": 2},
+    }
+    pos.after_cell("close", [grip])
+    pos.after_cell("lift", [{"name": "goto", "stateful": True, "summary": {"steps_used": 1, "reached": True}}])
+    pos.after_cell("inspect", [{"name": "look"}])
+    view = handoff(pos)
+    assert view["historical_gripper_report"]["feedback"]["holding"]
+    assert view["latest_motion"]["action_outcomes"][0]["tool"] == "goto"
+    assert view["latest_motion"]["motion_epoch"] > view["historical_gripper_report"]["motion_epoch"]
+    assert not pos.approved
+
+
+def test_repeated_reviewer_annotations_deduplicated_only_in_projection(pos):
+    review = audit()
+    review["issues"] = ["Height depends on the assumed plane."]
+    pos.before_request(Script(candidate(), review))
+    for i in range(5):
+        pos.after_cell(f"actual feedback {i}", [])
+    raw = copy.deepcopy(pos.evidence)
+    script = Script(None)
+    pos.before_request(script)
+    pending = script.calls[0]["payload"]["new_evidence"]
+    assert pos.evidence == raw
+    assert json.dumps(pending).count(review["issues"][0]) == 1
+    assert "same_review_as" in pending[-1]["text"]
+    assert all(f"actual feedback {i}" in item["text"] for i, item in enumerate(pending))
+
+
+def test_native_remeasurement_invalidates_binding_even_without_a_new_source(pos):
+    reading = {"id": 5, "found": True, "center_xyz": [0, 0, 0.8]}
+    link = {"instance_id": 5, "found": True, "current_eligible": True}
+    pos.after_cell("selected", [{"name": "openvl_locate_candidate", "summary": reading}],
+                   visual={"measurement_evidence": [link]})
+    pos.after_cell("renewed", [{"name": "measure", "summary": reading}])
+    view = handoff(pos)
+    packet, = view["openvl_pos_handoff"]["recent_packets"]
+    assert not packet["measurement_evidence"][0]["current_eligible"]
+    assert view["latest_measurement"]["current_eligible"]
+    pos.after_cell("lagged", [{"name": "measure", "summary": dict(reading, current_at_measurement=False)}])
+    view = handoff(pos)
+    assert not view["latest_measurement"]["current_eligible"]
+    assert "center_xyz" not in view["latest_measurement"]

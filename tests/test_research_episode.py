@@ -2,17 +2,17 @@
 
 import json
 
-import pytest
-
 import fakes
+import pytest
+from test_research_pos import audit, candidate, final_review
+from test_vision import scene_and_table  # noqa: F401
+
 from hexashell.research import modules
-from hexashell.research.maintenance import state_report
+from hexashell.research.maintenance import Maintenance, state_report
 from hexashell.runtime import episode
 from hexashell.runtime.llm import Reply
 from hexashell.xpl.adapter import PolicyHost
 from hexashell.xpl.session import RoboDojoSession
-from test_research_pos import candidate, audit, final_review
-from test_vision import scene_and_table  # noqa: F401
 
 
 def call(name, **args):
@@ -39,6 +39,26 @@ def test_non_executable_reports():
     assert read([fakes.python_call("robot.wait(1)")]) is None
     assert read(submit({"abc": 2}) * 2) is None
     assert read([], "[]") is None
+    assert read(submit('{"abc": 2}')) == {"abc": 2}
+    assert read(submit("not JSON")) is None
+    assert read([call("submit_harness_state", payload={}, code="robot.wait(1)")]) is None
+
+
+def test_review_deadlines_share_the_admitted_round():
+    from types import SimpleNamespace
+
+    settings = SimpleNamespace(research_max_requests=32, pos_budget_fraction=.2, budget_s=480,
+                               pos_stage_s=0, request_timeout_s=90, script="")
+    ep = SimpleNamespace(rec=SimpleNamespace(event=lambda _: None), tokens={}, s=settings,
+                         gateway=SimpleNamespace())
+    m = Maintenance(ep, True)
+    assert m.stage == 16
+    assert m._timeout("pos_belief", 32) == pytest.approx(64 / 3)
+    assert m._timeout("pos_repair", 9) == 6
+    assert m._timeout("pos_sentinel", 3) == 3
+    settings.pos_stage_s = 12
+    m = Maintenance(ep, True)
+    assert m._timeout("pos_belief", 36) == m._timeout("pos_sentinel", 25) == 12
 
 
 @pytest.fixture
@@ -132,6 +152,47 @@ robot.look("head")
             assert sum(str(m.get("content")).startswith("POS_CONTEXT") for m in msgs) == 1
     assert any("openvl_pos_handoff" in str(m) for m in asked[-1][1])
     assert any(e["kind"] == "minimal_agp" for e in events)
+    assert stats["gaph"] == {"fast_calls": 1, "fast_plans": 1, "agp_opened": 1, "hints": 0}
+
+
+def test_current_measurement_handoff_and_invalidation(run):
+    pytest.importorskip("openvlharness")
+    result, asked, events, _ = run(
+        [
+            [call("Visual_Grounding_Tool", query="red block", camera="head")],
+            [fakes.python_call("o = robot.locate_candidate('segment_red_block', 1); assert o.found")],
+            [fakes.python_call("assert robot.fast_grasp(o); robot.wait(1)")],
+            [fakes.finish_call()],
+        ],
+        pos_budget_fraction=0, research_max_requests=4,
+    )
+    contexts = [e["context"] for e in events if e["kind"] == "research_context"]
+    state, handoff = contexts[2].split("\nCOMPOSITE_HANDOFF\n")
+    state = json.loads(state.removeprefix("POS_CONTEXT\n"))
+    handoff = json.loads(handoff)
+    assert state["requests_left_including_this_reply_and_reviews"] == 2
+    assert len(state["grasp_guidance"]) == 1
+    estimate = handoff["latest_measurement"]
+    assert estimate["current_eligible"] and estimate["size"] and estimate["center_xyz"]
+    packet = handoff["openvl_pos_handoff"]["recent_packets"][-1]
+    link, = packet["measurement_evidence"]
+    assert link["instance_id"] == estimate["id"] and link["current_eligible"]
+    assert link["binding_id"] == "segment_red_block" and link["candidate_number"] == 1
+    assert "grasp_guidance" not in str(asked[-1][1])
+    last = json.loads(contexts[-1].split("\nCOMPOSITE_HANDOFF\n")[1])
+    assert not last["latest_measurement"]["current_eligible"]
+    assert "center_xyz" not in last["latest_measurement"]
+    assert result["research"]["gaph"]["fast_plans"] == 1
+    assert result["step"] == 1
+
+
+def test_gaph_skips_measurement_superseded_before_next_reply(run):
+    result, _asked, events, _ = run(
+        [[fakes.python_call("o = robot.measure('red block'); assert o.found"),
+          fakes.python_call("robot.wait(1)")], [fakes.finish_call()]], "gaph"
+    )
+    assert result["research"]["gaph"]["hints"] == 0
+    assert not any(e["kind"] == "gaph_hint" for e in events)
 
 
 @pytest.mark.parametrize("profile", ["gaph", "pos", "openvl", "pos,gaph", "pos,openvl", "openvl,gaph", "off"])
@@ -145,7 +206,7 @@ assert hasattr(robot, "locate_candidate") == {"openvl" in selected}
 assert not hasattr(robot, "both")
 robot.look("head")
 """
-    result, asked, events, cells = run(
+    result, asked, _events, _cells = run(
         [[fakes.python_call(code)], [fakes.finish_call()]], profile, pos_budget_fraction=0
     )
     assert ("research" in result) == bool(selected)
@@ -164,7 +225,7 @@ def test_request_limit_reserves_executor_and_rejects_unaudited_success(run):
 
 
 def test_maintenance_repair_cannot_execute_a_robot_call(run):
-    result, asked, events, _ = run(
+    result, _asked, events, _ = run(
         [
             [fakes.python_call("robot.wait(1)")],
             submit(candidate()),
@@ -185,7 +246,7 @@ def test_maintenance_repair_cannot_execute_a_robot_call(run):
 
 def test_visual_selection_reaches_gaph_in_one_session(run):
     pytest.importorskip("openvlharness")
-    result, _, events, cells = run(
+    result, _, events, _cells = run(
         [
             [call("Visual_Grounding_Tool", query="red block", camera="head")],
             [call("Zoom_In_Tool", binding_id="segment_red_block", candidate_number=1)],

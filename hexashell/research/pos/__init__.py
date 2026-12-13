@@ -29,6 +29,7 @@ VISUAL_KEYS = (
     "candidates",
     "error",
     "automatic_multiview_geometry",
+    "measurement_evidence",
 )
 
 
@@ -61,6 +62,10 @@ class Pos(ProgressLite):
         self.latest_feedback = None
         self.last_audited_directive = None
         self.recent_actions = deque(maxlen=4)
+        self.latest_measurement = None
+        self.measured_at = {}
+        self.last_gripper = None
+        self.previous_warnings = set()
         self.last_failure_sequence = None
         self.committed_sequence = None
         self.committed_epoch = None
@@ -74,6 +79,9 @@ class Pos(ProgressLite):
 Read COMPOSITE_HANDOFF with the last POS_CONTEXT, active gap, recent actions and review feedback.
 After motion an older directive is historical. Preserve unfinished task obligations. If a review
 fails, use newer public feedback, retain uncertainty and avoid repeating an action blindly.
+POS_CONTEXT is the last audited belief. Its gaps may predate later actions. COMPOSITE_HANDOFF
+reports newer public results, including measurement estimates and gripper feedback. Use reports
+only for their stated time and scope. A historical measurement cannot certify the current pose.
 Optional python step={goal,phase,expected} records changes of intent. Use an achievement ID or
 task-root as goal. Describe an unresolved observation as missing, and a new approach as change.
 Moving does not verify grasping, holding does not identify the object, and release does not
@@ -292,6 +300,23 @@ assumptions, preserve source IDs and inspect missing values before numerical cal
                 and self.evidence[link["pos_evidence_id"]].get("current_eligible", False)
             ]
             packets.append(row)
+        # Source links describe a measurement, never a delivered image. A new
+        # measurement of the same object supersedes the earlier one, including
+        # when no simulation step elapsed. Do not rewrite delivery-time records.
+        seen = set()
+        for packet in reversed(packets):
+            for measurement in reversed(packet.get("measurement_evidence", [])):
+                identity = measurement.get("instance_id")
+                measurement["current_eligible"] = (
+                    packet["same_motion_epoch"]
+                    and packet["registered_observation"]
+                    and measurement.get("current_eligible") is True
+                    and measurement.get("found") is True
+                    and identity is not None
+                    and self.measured_at.get(identity, packet["sequence"]) == packet["sequence"]
+                    and identity not in seen
+                )
+                seen.add(identity)
         return {
             "scope": "Delivered OpenVL metadata only; not an alternative belief or new observation.",
             "latest_motion_epoch": self.motion_epoch,
@@ -310,7 +335,129 @@ assumptions, preserve source IDs and inspect missing values before numerical cal
         }
 
     def runtime_context(self):
-        return "COMPOSITE_HANDOFF\n" + json.dumps(self.decision_context(), ensure_ascii=False, default=str)
+        """Project the latest public results. POS_CONTEXT already carries the complete belief."""
+        view = self.decision_context()
+        handoff = {
+            k: view[k]
+            for k in (
+                "observation_sequence",
+                "committed_sequence",
+                "belief_updated_for_latest_feedback",
+                "current_motion_epoch",
+                "task_progress",
+            )
+        }
+        if self.committed_sequence is None:
+            handoff["update"] = "No audit committed yet. Use public evidence."
+        elif self.committed_sequence != self.sequence:
+            handoff["update"] = "The audited gaps predate newer feedback. Compare the public results below."
+        if view["directive"]:
+            handoff["directive"] = {**view["directive"], "source_sequence": self.directive_sequence}
+        for key in ("maintenance_feedback", "last_committed_review"):
+            review = view[key]
+            if (
+                not review
+                or not review["issues"]
+                or (key == "last_committed_review" and review == self.review_feedback)
+            ):
+                continue
+            handoff[key] = {k: review[k] for k in ("sequence", "status", "issues", "omitted_issues")}
+
+        if self.recent_actions:
+            motion = self.recent_actions[-1]
+            handoff["latest_motion"] = {
+                k: motion[k] for k in ("evidence_id", "motion_epoch", "action_outcomes")
+            }
+        if self.last_gripper and (
+            not self.recent_actions or self.last_gripper["motion_epoch"] != self.motion_epoch
+        ):
+            handoff["historical_gripper_report"] = self.last_gripper
+        if self.last_failure:
+            # A prior failure is not evidence that the latest attempt failed.
+            handoff["last_failure"] = {
+                "sequence": self.last_failure_sequence,
+                "type": self.last_failure["type"],
+                "call": self.last_failure.get("call"),
+            }
+            if self.last_failure_sequence == self.sequence:
+                handoff["recovery_guidance"] = self.latest_feedback["recovery_guidance"]
+        if self.latest_feedback and self.latest_feedback["strategy_review_required"]:
+            handoff["cells_without_verified_progress"] = self.no_progress_cells
+
+        if self.latest_measurement and self.latest_measurement["evidence_id"] in self.evidence:
+            estimate = self.latest_measurement.copy()
+            if estimate["motion_epoch"] != self.motion_epoch or not estimate["current_eligible"]:
+                estimate = {
+                    k: estimate[k]
+                    for k in ("call", "evidence_id", "motion_epoch", "step", "label", "id", "error", "found")
+                    if k in estimate
+                }
+                estimate["current_eligible"] = False
+            handoff["latest_measurement"] = estimate
+        if self.visual_enabled:
+            packets = []
+            for packet in view["openvl_pos_handoff"]["recent_packets"]:
+                if not packet["same_motion_epoch"] or not packet["registered_observation"]:
+                    continue
+                row = {"evidence_id": packet["evidence_id"]}
+                for key in ("current_image_evidence_ids", "measurement_evidence", "calibration_image_ids"):
+                    if packet.get(key):
+                        row[key] = packet[key]
+                if len(row) > 1:
+                    packets.append(row)
+            handoff["openvl_pos_handoff"] = {"recent_packets": packets}
+        return "COMPOSITE_HANDOFF\n" + json.dumps(
+            handoff, ensure_ascii=False, default=str, separators=(",", ":")
+        )
+
+    def _record_reports(self, records, last_motion, visual):
+        """Expose measurements and actuation in call order without modifying audited world facts."""
+        eid = f"obs-{self.sequence}"
+        for i, record in enumerate(records):
+            if record.tool not in ("measure", "openvl_locate_candidate", "locate_candidate"):
+                continue
+            summary = record.summary
+            if summary.get("id"):
+                # A native Thing remeasurement may have no OpenVL binding.
+                self.measured_at[summary["id"]] = self.sequence
+            eligible = i > last_motion and record.ok and summary.get("found") is True
+            links = [
+                m for m in visual.get("measurement_evidence", []) if m.get("instance_id") == summary.get("id")
+            ]
+            if "current_at_measurement" in summary:
+                eligible = eligible and summary["current_at_measurement"]
+            elif links:
+                eligible = eligible and links[-1].get("current_eligible") is True
+            self.latest_measurement = {
+                "call": record.index,
+                "evidence_id": eid,
+                "motion_epoch": self.motion_epoch,
+                "current_eligible": eligible,
+                **{
+                    k: summary[k]
+                    for k in (
+                        "id",
+                        "found",
+                        "label",
+                        "size",
+                        "center_xyz",
+                        "top",
+                        "on",
+                        "on_z",
+                        "grip_yaw",
+                        "step",
+                        "err_mm",
+                        "warning",
+                        "notes",
+                    )
+                    if k in summary
+                },
+            }
+            if record.error:
+                self.latest_measurement["error"] = record.error
+        for outcome in self.latest_feedback["action_outcomes"]:
+            if outcome["tool"] == "gripper":
+                self.last_gripper = {"evidence_id": eid, "motion_epoch": self.motion_epoch, **outcome}
 
     def after_cell(self, text, records, images=(), *, error=None, visual=None, tool_name="python"):
         """Commit feedback once. Image source.call is local to this list of calls."""
@@ -420,6 +567,7 @@ assumptions, preserve source IDs and inspect missing values before numerical cal
             if feedback.get("last_failure"):
                 self.last_failure_sequence = self.sequence
 
+        self._record_reports(records, latest, visual or {})
         entry = self.evidence.get("obs-" + str(self.sequence))
         if entry:
             payload = json.loads(entry["text"])
@@ -444,7 +592,13 @@ assumptions, preserve source IDs and inspect missing values before numerical cal
                 "current_outcome_image_calls",
             )
         }
-        return "TASK_PROGRESS\n" + json.dumps(short, ensure_ascii=False, default=str)
+        # Metadata warnings are advisory. Keep the complete event log, but
+        # avoid appending the same warning to every tool turn in the history.
+        warnings = short["metadata_warnings"]
+        short["metadata_warnings"] = [w for w in warnings if w["kind"] not in self.previous_warnings]
+        self.previous_warnings = {w["kind"] for w in warnings}
+        short = {key: value for key, value in short.items() if value}
+        return "TASK_PROGRESS\n" + json.dumps(short, ensure_ascii=False, default=str, separators=(",", ":"))
 
     def _link_visual_evidence(self, visual):
         packet = {k: copy.deepcopy(visual[k]) for k in VISUAL_KEYS if k in visual}
@@ -456,7 +610,9 @@ assumptions, preserve source IDs and inspect missing values before numerical cal
             source = item["capture_source"]
             if source:
                 contexts.append({"pos_evidence_id": ref, "openvl_source": source})
-        if packet or contexts:
+        # A Python error alone is already in action feedback. It must not evict
+        # a real measurement from the four-packet visual history.
+        if packet.keys() - {"error"} or contexts:
             eid = "obs-" + str(self.sequence)
             # Keep small semantic links ahead of verbose metadata. Previously
             # only a potentially truncated observation text reached PoS; the
@@ -512,6 +668,9 @@ assumptions, preserve source IDs and inspect missing values before numerical cal
                     for g in packet.get("automatic_multiview_geometry", [])[-8:]
                 ],
             }
+            if packet.get("measurement_evidence"):
+                compact["measurement_evidence"] = copy.deepcopy(packet["measurement_evidence"][-8:])
+                kinds.append("measurement_source")
             self.delivered_visual_packets.append(compact)
             self._log("fusion_evidence_linked", **compact)
             entry = self.evidence.get(eid)

@@ -4,21 +4,22 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from test_vision import scene_and_table  # noqa: F401
 
 from hexashell.kernel.host import CallFailed, Kernel
+from hexashell.motion import ik, pose
 from hexashell.research.gaph import Gaph
 from hexashell.research.gaph.proxy import Robot
 from hexashell.research.gaph.workspace import GeometryWorkspace
 from hexashell.robot.host import RobotHost
 from hexashell.robot.results import Thing
 from hexashell.state import parse_obs
-from test_vision import scene_and_table  # noqa: F401
 
 
 @pytest.fixture
 def native(scene_and_table):  # noqa: F811
     scene, table = scene_and_table
-    host = RobotHost(SimpleNamespace(over=False), parse_obs(table.obs(), 1), scene=scene)
+    host = RobotHost(SimpleNamespace(over=False), parse_obs(table.obs(), 1), scene=scene, speed=ik.speed_named("v2"))
     log = []
     gaph = Gaph(host, log.append)
 
@@ -177,3 +178,75 @@ def test_lagged_snapshot_does_not_pass_current_guard(native):
         robot.fast_grasp(target)
     with pytest.raises(CallFailed, match="current view"):
         w.pixels("head")
+
+
+def test_thin_target_uses_the_native_driver_floor(native):
+    robot, host, gaph, _ = native
+    o = robot.measure("red block")
+    # Archived thin-target geometry. The model once replaced the proposed
+    # contact height with top - 20 mm, below the table.
+    o.center_xyz = (.3428, .0501, .7724)
+    o.grip_yaw = 88.6
+    o.top = .7797
+    o.size = (.0978, .0373, .0147)
+    assert gaph.is_current(o) and "fast_grasp" in gaph.hint(o)
+    p = robot.fast_grasp(o)
+    floor = ik.lowest_z(pose.rotation_of(90., o.grip_yaw, 0.), host.rig)
+    assert floor == .780
+    assert p["contact"]["xyz"] == [*o.center[:2], floor]
+    # These are independent previews from the current pose, not a motion sequence.
+    for leg in ("pregrasp", "contact"):
+        trial = robot.goto(**p[leg], dry_run=True)
+        assert trial.dry_run and trial.reached and not trial.moved
+        assert trial.target == pytest.approx(p[leg]["xyz"])
+        assert trial.arm == "right" and trial.target_angles[1] == o.grip_yaw
+    p["contact"]["xyz"][2] = .762
+    rejected = robot.goto(**p["contact"], dry_run=True)
+    assert not rejected.reached and rejected.alternatives
+    assert any("table" in note for note in rejected.notes)
+    assert host.driver.actions == 0
+
+
+def test_advice_is_optional_current_and_geometry_specific(native):
+    robot, host, gaph, log = native
+    first = robot.measure("red block")
+    assert "dry_run=True" in gaph.hint(first)
+    assert not gaph.is_current(deepcopy(first))
+    assert gaph.hint(None) == ""
+    second = robot.measure(first)
+    assert second.id == first.id and second.step == first.step
+    assert gaph.is_current(second) and not gaph.is_current(first)
+    assert gaph.hint(first) == ""
+    second.size = (.1652, .1414, .0277)
+    assert "width" in gaph.hint(second) and "agp" in gaph.hint(second)
+    assert [event["kind"] for event in log] == ["gaph_initialized"]
+    # An oversized box does not prove that the local grasp is too wide.
+    assert robot.fast_grasp(second) is not None
+    second.grip_yaw = None
+    assert robot.fast_grasp(second) is None
+    assert "no grip yaw" in gaph.hint(second) and "agp" in gaph.hint(second)
+    assert robot.agp(second).pixels("head").any()
+    host.snap.pictures_behind = 1
+    assert not gaph.is_current(second) and gaph.hint(second) == ""
+    assert host.driver.actions == 0
+
+
+def test_elevated_support_and_invalid_measurement(native):
+    robot, host, gaph, _ = native
+    o = robot.measure("red block")
+    o.center_xyz = (-.2, -.05, .810)
+    o.top = .82
+    o.on_z = .8
+    p = robot.fast_grasp(o)
+    assert p["contact"]["arm"] == "left"
+    assert p["contact"]["xyz"] == pytest.approx([-.2, -.05, .815])
+    assert p["pregrasp"]["xyz"] == pytest.approx([-.2, -.05, .91])
+    assert "roll" not in p["pregrasp"] and "roll" not in p["contact"]
+    for attr, bad in (("on_z", np.nan), ("top", .7), ("top", None), ("grip_yaw", np.inf),
+                      ("center_xyz", (0, 0, np.nan)), ("center_xyz", None)):
+        previous = getattr(o, attr)
+        setattr(o, attr, bad)
+        assert robot.fast_grasp(o) is None
+        assert "agp" in gaph.hint(o)
+        setattr(o, attr, previous)
+    assert host.driver.actions == 0

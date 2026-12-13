@@ -6,16 +6,22 @@ import base64
 import copy
 import io
 import json
+from collections import deque
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
 from jsonschema import ValidationError, validate
-from openvlharness.bootstrap import build_capabilities, load_agent_config, memory_factory
+from openvlharness.bootstrap import (
+    build_capabilities,
+    load_agent_config,
+    memory_factory,
+)
 from openvlharness.contracts import VirtualCall
+from PIL import Image
 
 from ...kernel.host import CallFailed, Stop, brief
 from ...robot.host import MOTIONS
+from ...robot.results import Mask, Thing
 from ...state import CAMERAS
 from ...vision.cameras import check_cam
 from . import GUIDE
@@ -50,6 +56,9 @@ class OpenVL:
         self._delivered = []
         self._geometry_contexts = {}
         self._routes = []
+        self._mask_bindings = {}
+        self._measurements = deque(maxlen=8)
+        self._last_measurement = {}
         self.history = PassiveVisualHistory(self)
         if self.root is not None:
             self.history.safely(self.root.mkdir, parents=True, exist_ok=True)
@@ -145,6 +154,8 @@ class OpenVL:
         self._delivered = []
         self._geometry_contexts = {}
         self._routes = []
+        self._measurements.clear()
+        self._last_measurement.clear()
         self.history.safely(self.history.begin, name, args)
 
     def after_tool(self, output=None):
@@ -166,9 +177,51 @@ class OpenVL:
                 row["source"] = self.frame_context(row["source"]["image_id"])
             row["image_contexts"] = [self.frame_context(ref) for ref in row.get("images", ())]
             packet.setdefault("routed_perception", []).append(row)
+        # These are links to measurements, not additional delivered pictures.
+        # An earlier call may have moved the arm or replaced a Thing at the same step.
+        for record in self._measurements:
+            source = self.frame_context(record["source_image_id"])
+            latest = self._last_measurement.get(record["instance_id"]) == record["measurement_id"]
+            current = record["found"] and latest and source["current_camera_pixels"]
+            packet.setdefault("measurement_evidence", []).append(dict(record, current_eligible=current))
         self.history.safely(self.history.finish, output, self._delivered)
         self.persist()
         return packet
+
+    def _candidate_number(self, binding, mask, *, cleaned):
+        """Native find orders by score. OpenVL numbers left to right, including duplicates."""
+        from pycocotools import mask as mask_utils
+
+        from ...vision.matching import parts
+
+        data = self.groundings[binding]["data"]
+        matches = []
+        for i, (score, counts) in enumerate(zip(data["scores"], data["masks"]), 1):
+            if round(score, 3) != mask.score:
+                continue
+            pixels = mask_utils.decode({"size": data["size"], "counts": counts}).astype(bool)
+            # Scene._instances removes small disconnected specks for text measurements.
+            if np.array_equal(parts(pixels) if cleaned else pixels, mask.pixels):
+                matches.append(i)
+        return matches[0] if len(matches) == 1 else None
+
+    def _link_measurement(self, thing, binding, selection, number=None):
+        """Retain no masks, rendered images or 3-D data in the evidence handoff."""
+        frame_id = self.groundings[binding]["source_image_id"]
+        frame = self.frames[frame_id]
+        mask = thing.masks.get(frame["camera"])
+        if number is None and mask is not None:
+            number = self._candidate_number(binding, mask, cleaned=selection == "automatic")
+        if selection == "mask" and number is None:
+            # The worker may edit a returned Mask. Never infer a choice from its id alone.
+            return
+        record = dict(measurement_id=f"measure_{self.history.call_index}", selection=selection,
+                      binding_id=binding, candidate_number=number, instance_id=thing.id or None,
+                      found=thing.found, source_image_id=frame_id, camera=frame["camera"],
+                      source_step=frame["source_step"], source_seq=frame["source_seq"],
+                      action_revision=frame["action_revision"])
+        self._measurements.append(record)
+        self.event("measurement_linked", **record)
 
     def _camera_context(self, camera):
         previous = self._geometry_contexts.get(camera, {}).get("image_id")
@@ -273,7 +326,7 @@ class OpenVL:
         """Return a current selected-mask pixel without measuring robot geometry."""
         import cv2
 
-        source, data, mask, _ = self._current_candidate(binding_id, candidate_number)
+        source, _data, mask, _ = self._current_candidate(binding_id, candidate_number)
         binary = (mask > 0).astype(np.uint8)
         # Padding treats image edges as boundaries even for a full-frame mask.
         distance = cv2.distanceTransform(np.pad(binary, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
@@ -290,6 +343,7 @@ class OpenVL:
                        plane_sigma_m=None):
         """Project a current original-image pixel onto a caller-supplied z plane."""
         import hashlib
+
         from .geometry import calibrated_view, project_to_plane
 
         if not isinstance(image_id, str):
@@ -343,6 +397,7 @@ class OpenVL:
         self.event("selected_mask_geometry", binding_id=binding_id, candidate_number=candidate_number,
                    source_image_id=source["image_id"], source_step=source["source_step"],
                    primitive_ledger_index=self.history.call_index, geometry_payload=public_result(thing))
+        self.history.safely(self._link_measurement, thing, binding_id, "explicit", candidate_number)
         return thing
 
     def invoke(self, name, args):
@@ -492,6 +547,7 @@ class OpenVL:
             raise CallFailed("RobotError", f"PerceptionChoiceRequired: inspect the numbered image for "
                              f"{binding!r}, then robot.locate_candidate({binding!r}, n) with its "
                              "one-based number. No implicit geometry was returned. Do not replay prior actions.")
+        return binding
 
     def dispatch(self, name, args, kwargs):
         """Record public outcomes and motion epochs without issuing extra robot calls."""
@@ -504,6 +560,9 @@ class OpenVL:
         result = error = None
         try:
             result = self._dispatch(name, args, kwargs)
+            if isinstance(result, Thing) and result.id:
+                # A failed remeasurement also supersedes an earlier success.
+                self._last_measurement[result.id] = f"measure_{self.history.call_index}"
             return result
         except (ValueError, TypeError) as exc:
             error = str(exc)
@@ -535,11 +594,30 @@ class OpenVL:
             if isinstance(target, str):
                 scene = self.host.scene
                 previous = scene.text_proposals
-                scene.text_proposals = self._route
+                binding = None
+
+                def route(*proposal):
+                    nonlocal binding
+                    binding = self._route(*proposal)
+
+                scene.text_proposals = route
                 try:
-                    return self.host.dispatch(name, args, kwargs)
+                    result = self.host.dispatch(name, args, kwargs)
                 finally:
                     scene.text_proposals = previous
+                if binding is not None:
+                    if name == "measure":
+                        self.history.safely(self._link_measurement, result, binding, "automatic")
+                    else:
+                        self._mask_bindings = {k: v for k, v in self._mask_bindings.items() if k in scene.masks}
+                        self._mask_bindings.update({m.id: binding for m in result})
+                return result
+            if name == "measure" and isinstance(target, Mask):
+                result = self.host.dispatch(name, args, kwargs)
+                binding = self._mask_bindings.get(target.id)
+                if binding is not None:
+                    self.history.safely(self._link_measurement, result, binding, "mask")
+                return result
         result = self.host.dispatch(name, args, kwargs)
         if name == "camera":
             self.history.safely(self._camera_context, result.name)

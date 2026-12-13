@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 
 from ..kernel.host import CallFailed, Stop, brief
 from ..robot.host import MOTIONS
@@ -26,6 +27,7 @@ def _arguments(name, args, kwargs):
         "gaph_fast": ("instance_id",),
         "gaph_agp": ("instance_id",),
         "measure": ("target",),
+        "openvl_locate_candidate": ("binding_id", "candidate_number"),
         "look": ("cams",),
         "find": ("cam", "text"),
     }
@@ -69,6 +71,8 @@ def _summary(value):
         "step",
         "notes",
     )
+    if isinstance(value, Thing):
+        fields += ("label", "size", "on", "on_z", "warning", "why_missing", "views", "seq")
     return {k: getattr(value, k) for k in fields if hasattr(value, k)}
 
 
@@ -84,6 +88,8 @@ class Research:
         self.ep, self.selected = ep, selected
         self.log = ep.rec.event
         self.visual = self.gaph = self.pos = None
+        self.measured = {}
+        self.gaph_stats = Counter(fast_calls=0, fast_plans=0, agp_opened=0, hints=0)
         self.records = []
         self.picture_sources = {}
         self.cell_error = None
@@ -92,7 +98,7 @@ class Research:
         host.raw_look = bool(selected & {"pos", "openvl"})
         initial = dict(session.start_pictures())
         if "gaph" in selected:
-            from .gaph import Gaph, GUIDE
+            from .gaph import GUIDE, Gaph
 
             self.gaph = Gaph(host, self.log)
             self.guides.append(GUIDE)
@@ -104,7 +110,6 @@ class Research:
                 self.log,
                 root=ep.rec.dir / "openvl_visual",
                 initial_images=initial,
-                measured=self.gaph.measured if self.gaph else None,
             )
             self.guides.append(
                 self.visual.prompt()
@@ -132,12 +137,33 @@ class Research:
         self.log(dict(kind="research_initialized", modules=sorted(selected), motion=s.motion))
 
     def before_request(self, messages):
+        # Only carry a hint to the next decision. A later cell in this same reply
+        # may already have moved, replaced the measurement, or used the tool.
+        hints = []
+        if self.gaph:
+            for thing in list(self.measured.values())[-3:]:
+                if self.gaph.is_current(thing):
+                    hint = self.gaph.hint(thing)
+                    if hint:
+                        hints.append(hint)
+                        self.log(dict(kind="gaph_hint", instance_id=thing.id, step=thing.step, hint=hint))
+            self.gaph_stats["hints"] += len(hints)
+            self.measured.clear()
         if self.pos:
             self.maintenance.run()
             # Replace the current view instead of accumulating full belief snapshots in history.
-            context = "POS_CONTEXT\n" + _json(self.pos.context()) + "\n" + self.pos.runtime_context()
+            state = dict(self.pos.context())
+            if hints:
+                state["grasp_guidance"] = hints
+            if self.maintenance.limit:
+                state["requests_left_including_this_reply_and_reviews"] = (
+                    self.maintenance.limit - self.maintenance.attempts
+                )
+            context = "POS_CONTEXT\n" + _json(state) + "\n" + self.pos.runtime_context()
             messages.append({"role": "user", "content": context})
             self.log(dict(kind="research_context", turn=self.ep.turns + 1, context=context))
+        elif hints:
+            messages.append({"role": "user", "content": "\n".join(hints)})
 
     def dispatch(self, name, args, kwargs):
         session = self.ep.session
@@ -151,6 +177,12 @@ class Research:
         try:
             if self.gaph and name.startswith("gaph_"):
                 value = self.gaph.dispatch(name, args, kwargs)
+                self.measured.pop(str(record["kwargs"].get("instance_id")), None)
+                if name == "gaph_fast":
+                    self.gaph_stats["fast_calls"] += 1
+                    self.gaph_stats["fast_plans"] += int(value is not None)
+                elif name == "gaph_agp":
+                    self.gaph_stats["agp_opened"] += 1
                 record["summary"] = (
                     {"snapshot_id": value["snapshot_id"], "cameras": list(value["frames"])}
                     if name == "gaph_agp"
@@ -163,7 +195,16 @@ class Research:
                 value = session.dispatch(name, args, kwargs)
             if self.gaph and isinstance(value, Thing):
                 self.gaph.measured(value)
+                if value.found:
+                    self.measured[str(value.id)] = value
+                else:
+                    self.measured.pop(str(value.id), None)
             record["summary"] = _summary(value)
+            if isinstance(value, Thing) and self.pos:
+                snap = session.host.snap
+                record["summary"]["current_at_measurement"] = bool(
+                    value.found and not snap.pictures_behind and value.seq == snap.seq and value.step == snap.step
+                )
             return value
         except CallFailed as exc:
             record["error"] = f"{exc.kind}: {exc.text}"[:1000]
@@ -268,6 +309,8 @@ class Research:
 
     def report(self):
         result = dict(modules=sorted(self.selected), **self.maintenance.report())
+        if self.gaph:
+            result["gaph"] = dict(self.gaph_stats)
         if self.visual:
             result["openvl"] = self.visual.summary()
         if self.pos:

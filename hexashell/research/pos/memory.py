@@ -807,6 +807,29 @@ not execute retries. Belief maintenance shares your time and request budget.
             "public_api_semantics": copy.deepcopy(PUBLIC_API_SEMANTICS),
         }
 
+    def _pending_evidence(self, pending):
+        """Send repeated reviewer notes once, retaining the exact reference for each use.
+
+        Degraded maintenance can leave many observations pending. Their shared review
+        feedback is bookkeeping. Never deduplicate sensor reports, tool errors or pixels.
+        """
+        first = {}
+        for ref in pending:
+            entry = self.evidence[ref]
+            if entry["type"] != "tool":
+                yield entry
+                continue
+            body = json.loads(entry["text"])
+            for key in ("component_review_feedback", "last_committed_review"):
+                review = body.get(key)
+                if review:
+                    signature = json.dumps(review, sort_keys=True)
+                    if signature in first:
+                        body[key] = {"same_review_as": first[signature]}
+                    else:
+                        first[signature] = f"{ref}.{key}"
+            yield {**entry, "text": json.dumps(body, ensure_ascii=False, separators=(",", ":"))}
+
     def before_request(self, model_call):
         if not self.pending:
             return ""
@@ -824,7 +847,7 @@ not execute retries. Belief maintenance shares your time and request budget.
         payload = {
             "task": self.task,
             "previous_belief": copy.deepcopy(self.belief),
-            "new_evidence": [self.evidence[r] for r in pending],
+            "new_evidence": list(self._pending_evidence(pending)),
             "available_evidence": [
                 {k: v for k, v in item.items() if k != "text"} for item in self.evidence.values()
             ],

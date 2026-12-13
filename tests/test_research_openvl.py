@@ -1,13 +1,15 @@
 # Copyright 2026 PyRUA-Lean Contributors. Adapted for HexaShell, Apache-2.0.
 """Offline RoboDojo integration using real HexaShell cameras, mask registration, geometry and kernel."""
-from types import SimpleNamespace
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 pytest.importorskip("openvlharness")
 pytest.importorskip("pycocotools")
+
+from test_vision import scene_and_table  # noqa: F401
 
 from hexashell.kernel.host import CallFailed, Kernel
 from hexashell.research.openvl import OpenVL
@@ -17,7 +19,6 @@ from hexashell.robot.host import RobotHost
 from hexashell.robot.proxy import Robot
 from hexashell.robot.results import Thing
 from hexashell.state import parse_obs
-from test_vision import scene_and_table  # noqa: F401
 
 
 @pytest.fixture
@@ -106,7 +107,12 @@ assert o.found and o.center[0] > 0
 print(prior, o.id)
 """)
         assert not result.error and "17 1" in result.output
-        assert v.after_tool() == {}
+        selected = v.after_tool()
+        assert set(selected) == {"measurement_evidence"}
+        link, = selected["measurement_evidence"]
+        assert link["binding_id"] == binding and link["candidate_number"] == 2
+        assert link["selection"] == "explicit" and link["instance_id"] == native.measured[-1].id
+        assert link["source_image_id"] == route["source"]["image_id"] and link["current_eligible"]
         assert isinstance(native.measured[-1], Thing)
         assert native.scene.things()[0] is native.measured[-1]
         assert not native.table.step
@@ -126,16 +132,91 @@ def test_find_and_single_measure_preserve_native_types_and_mask_identity(native)
     packet = v.after_tool()
     assert len(masks) == 2 and packet["routed_perception"][0]["route_status"] == "explicit_mask_list"
     v.before_tool()
-    assert isinstance(r.measure(masks[0]), Thing)
-    assert r.measure("red block").found
+    first = r.measure(masks[0])
+    assert isinstance(first, Thing)
+    second = r.measure("red block")
+    assert second.found
     assert r.find("head", at=masks[0].centroid)
-    assert not v.after_tool()  # automatic unambiguous routes are archived only
+    delivery = v.after_tool()
+    assert set(delivery) == {"measurement_evidence"}
+    by_mask, automatic = delivery["measurement_evidence"]
+    assert by_mask["selection"] == "mask" and by_mask["instance_id"] == first.id
+    assert by_mask["binding_id"] == packet["routed_perception"][0]["binding_ids"][0]
+    assert by_mask["candidate_number"] == 2  # first native mask is the rightmost, not OpenVL #1
+    assert automatic["selection"] == "automatic" and automatic["instance_id"] == second.id
+    assert automatic["current_eligible"] and automatic["candidate_number"] == 2  # weak blue proposal remains #1
+    assert by_mask["current_eligible"] == (first.id != second.id)
+    assert automatic["source_image_id"] == v.groundings[automatic["binding_id"]]["source_image_id"]
+    assert automatic["source_step"] == native.table.step
+    assert automatic["source_seq"] == native.host.snap.seq
+    assert len(json.dumps(delivery)) < 800
     assert v.summary()["automatic_grounding_calls"] == 2
     assert native.scene.text_proposals is None
+    v.before_tool()
     assert not r.measure("not-a-real-colour").found
+    absent, = v.after_tool()["measurement_evidence"]
+    assert not absent["found"] and not absent["current_eligible"]
+    assert absent["instance_id"] is None and absent["candidate_number"] is None
     archived = [e for e in native.events if e["kind"] == "openvl_automatic_perception_result"][-1]
     assert archived["payload"]["route_status"] == "no_usable_instance"
     assert not archived["payload"]["candidates"]
+
+
+def test_measurement_handoff_rechecks_motion_and_remeasurement(native):
+    v, r = native.v, native.robot
+    binding = ground(v)["binding_ids"][0]
+    v.before_tool()
+    r.locate_candidate(binding, 2)
+    r.wait(1)
+    current = r.measure("red block")
+    packet = v.after_tool()
+    previous, latest = packet["measurement_evidence"]
+    assert previous["source_step"] == 0 and not previous["current_eligible"]
+    assert latest["source_step"] == 1 and latest["current_eligible"]
+    assert previous["action_revision"] < latest["action_revision"]
+    assert not any(k in json.dumps(packet) for k in ("pred_masks", "image_contexts", "boxes", "candidates"))
+    assert len(native.pictures) == 1  # only explicit Grounding delivered pixels
+    v.before_tool()
+    assert not v.after_tool()
+    assert current.found
+    v.before_tool()
+    item = r.measure("red block")
+    assert r.measure(item).found
+    link, = v.after_tool()["measurement_evidence"]
+    assert not link["current_eligible"]  # same-step native refresh replaced its measurement
+
+
+def test_measurement_handoff_handles_stale_mask_and_lagged_camera(native):
+    v, r = native.v, native.robot
+    v.before_tool()
+    mask = r.find("head", "red block")[0]
+    r.wait(1)
+    assert r.measure(mask).found
+    old, = v.after_tool()["measurement_evidence"]
+    assert not old["current_eligible"] and old["source_step"] == 0
+    v.before_tool()
+    native.host.snap.pictures_behind = 1
+    assert r.measure("red block").found
+    delayed, = v.after_tool()["measurement_evidence"]
+    assert not delayed["current_eligible"]
+
+
+def test_compact_handoff_is_bounded_and_does_not_claim_edited_masks(native):
+    from copy import deepcopy
+
+    v, r = native.v, native.robot
+    v.before_tool()
+    first = r.find("head", "red block")[0]
+    changed = deepcopy(first)
+    changed.pixels = np.roll(first.pixels, 10, axis=1)
+    r.measure(changed, cams=["head"])
+    assert not v.after_tool().get("measurement_evidence")
+    v.before_tool()
+    for _ in range(10):
+        assert r.measure(first, cams=["head"]).found
+    links = v.after_tool()["measurement_evidence"]
+    assert len(links) == 8 and len({r["measurement_id"] for r in links}) == 8
+    assert [r["current_eligible"] for r in links] == [False] * 7 + [True]
 
 
 def test_frame_epoch_history_and_caught_ambiguity(native):

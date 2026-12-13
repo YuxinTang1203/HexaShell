@@ -56,6 +56,14 @@ OpenVL 的 `visual_data`、`visual_candidate`、`visual_project`、`locate_candi
 
 主动提交 `finish(status="success", summary=...)` 时，PoS 需要当前证据和整任务审核。未批准时，智能体获得原因并可继续。其他结束状态保留原生语义。仿真器可以先自动结束，最终成绩始终来自 RoboDojo。默认给维护分配总预算的 20%，按剩余预算和阶段数安排调用，预留执行与结束审核时间。用 `HEXASHELL_POS_BUDGET_FRACTION` 和 `HEXASHELL_POS_STAGE_S` 调整。脚本模式不消费辅助模型请求。
 
+### 从候选到动作的检查方法
+
+- 先看 `events.jsonl` 中的 `openvl_measurement_linked`。自动文本测量、编号选择和先 `find` 再测量掩码会记录来源。只有能唯一匹配时才标注编号。收到来源记录不代表模型收到新的图像。
+- 再看 `research_context`。PoS 在 `COMPOSITE_HANDOFF` 中提示最新测量、动作和夹爪反馈。跨动作的旧测量会去掉坐标。即使步数没变，同一实例复测也会使之前的来源失效。审核未通过时，保留此前的任务状态和待审核证据。核对 `current_eligible` 与观察序号，避免把先前的判断当作新结果。
+- 对于尚未使用几何工具的当前测量，下一次执行请求会收到一次抓取提示。当测得的整体宽度超过夹爪开口或缺少方向时，提示模型考虑用 AGP 检查局部。模型仍可选择原生驱动。Fast 保留支撑面净空，并检查当前夹爪姿态需要的桌面净空。预检从当前机械臂姿态出发，不能把两次独立预检视为整条路径已通过。
+- `result.json` 的 `research.gaph` 分开统计提示、Fast 调用、返回有效建议和打开 AGP 的次数。是否采用建议要回查 `cells.jsonl` 与驱动反馈。打开 AGP 不代表做了几何运算，返回建议不代表执行成功。
+- 执行请求会显示包含本次和维护在内的剩余请求数。PoS 保留调度器的整轮时间额度，默认状态生成或修复最多使用本轮剩余时间的三分之二，独立审核可以使用其余时间。设置正数 `HEXASHELL_POS_STAGE_S` 时，单次调用仍受该上限约束。超时与格式异常不会跳过状态审核。
+
 ## 运行记录
 
 每次启动会在 `results/` 下创建独立目录。`result.json` 记录官方结果、调用次数和研究模块统计。总 Token 已包含维护调用，单列费用不能重复相加。`events.jsonl` 记录每轮动态上下文、审核、预算和证据交接。`transcript.json` 保存原生对话。`cells.jsonl` 保存代码和驱动反馈。`openvl_visual/manifest.json` 索引图像、掩码绑定和历史来源。密钥只由宿主读取。
