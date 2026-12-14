@@ -108,6 +108,27 @@ class Gaph:
             return None
         return center[0], center[1], top + .090, contact_z, yaw
 
+    def _section_hint(self, thing, geometry):
+        """Use the same registered masks and closing line as the public AGP tool."""
+        from .workspace import GeometryWorkspace
+
+        try:
+            data = self._workspace(thing, geometry)
+            section = GeometryWorkspace(**data, check_current=lambda: None).grip_section()
+        except (KeyError, ValueError):
+            return " Mask section unavailable. Recheck the view."
+        if section["status"] != "estimated":
+            return f" Mask section unknown ({section['reason']}). Check the contact in another view."
+        margin = section["min_side_margin_m"] * 1000
+        width = section["projected_width_m"] * 1000
+        dx, dy = [(c - p) * 1000 for c, p in zip(section["centered_xyz"][:2], geometry[:2])]
+        text = (f" Conditional mask slice at z={geometry[3]:.4f} m, yaw={geometry[4]:.1f} deg: "
+                f"width {width:.1f} mm, minimum side margin {margin:.1f} mm, "
+                f"midpoint offset XY ({dx:+.1f},{dy:+.1f}) mm. Verify before editing.")
+        if margin <= 0:
+            text += " The projected section does not clear both jaws. Test a different center or angle."
+        return text
+
     def hint(self, thing):
         """Short, advisory feedback derived only from the current public Thing and the rig."""
         if not self.is_current(thing):
@@ -127,16 +148,17 @@ class Gaph:
             prefix += "Single view. Check height and identity before relying on this grip. "
         width = thing.size[1] if thing.size is not None else None
         gap = self.host.rig.gripper.open_gap_m
+        section = self._section_hint(thing, geometry)
         if width is not None and width > gap:
             return (prefix + f"Box width {1000 * width:.0f} mm exceeds opening {1000 * gap:.0f} mm. "
                     f"Inspect a local slice with print(robot.agp({identity}).grip_section()). "
-                    "A projected width alone cannot establish a grasp.")
+                    "A projected width alone cannot establish a grasp." + section)
         support = max(self.host.rig.table_z, thing.on_z or self.host.rig.table_z)
         z = geometry[3]
         advice = (f"Thin target. Keep the vertical contact floor z={z:.4f} m when editing."
                   if z > thing.top - .020 and z >= support + .015 else "Keep contact above the support.")
         return (prefix + f"Optional p=robot.fast_grasp({identity}). If p, preview "
-                f"robot.goto(**p['pregrasp'], dry_run=True). {advice}")
+                f"robot.goto(**p['pregrasp'], dry_run=True). {advice}" + section)
 
     def _fast(self, identity, *, arm=None):
         thing = self._current(identity)
@@ -154,8 +176,7 @@ class Gaph:
         self.log(dict(kind="minimal_fast", instance_id=str(thing.id), step=thing.step, plan=plan))
         return plan
 
-    def _agp(self, identity):
-        thing = self._current(identity)
+    def _workspace(self, thing, geometry):
         frames = {}
         for name, mask in thing.masks.items():
             registered, view = self.host.scene.mask_and_view(mask)
@@ -166,19 +187,23 @@ class Gaph:
                                          mask=registered.pixels.copy(), robot=view.blind.copy())
         if not frames:
             raise ValueError("No registered mask in this view")
+        section = dict(open_gap_m=self.host.rig.gripper.open_gap_m,
+                       xyz=(geometry[0], geometry[1], geometry[3]) if geometry else None,
+                       yaw=thing.grip_yaw)
+        return dict(frames=frames, center=thing.center_xyz, snapshot_id=(thing.id, thing.step),
+                    section=section)
+
+    def _agp(self, identity):
+        thing = self._current(identity)
+        data = self._workspace(thing, self._geometry(thing))
         # Two AGP handles opened on the same measurement may coexist. A new
         # Thing at the same step must invalidate both, even with identical pixels.
         previous, version = self._versions.get(thing.id, (None, 0))
         if previous is None or previous() is not thing:
             version += 1
             self._versions[thing.id] = weakref.ref(thing), version
-        self.log(dict(kind="minimal_agp", instance_id=str(thing.id), step=thing.step, cameras=list(frames)))
-        geometry = self._geometry(thing)
-        section = dict(open_gap_m=self.host.rig.gripper.open_gap_m,
-                       xyz=(geometry[0], geometry[1], geometry[3]) if geometry else None,
-                       yaw=thing.grip_yaw)
-        return dict(frames=frames, center=thing.center_xyz, snapshot_id=(thing.id, thing.step),
-                    version=version, section=section)
+        self.log(dict(kind="minimal_agp", instance_id=str(thing.id), step=thing.step, cameras=list(data["frames"])))
+        return dict(data, version=version)
 
     def _check(self, identity, version):
         thing = self._current(identity)

@@ -591,3 +591,22 @@ def test_integer_refresh_rejects_multiple_instances(native):
     with pytest.raises(CallFailed, match="numbered mask"):
         r.measure(second.id)
     assert r.measure(second).id == second.id
+
+
+def test_explicit_refresh_uses_saved_identity_and_current_pixels(native):
+    v, r = native.v, native.robot
+    v.before_tool()
+    red = r.measure("red block")
+    blue = r.measure("blue block")
+    links = v.after_tool()["measurement_evidence"]
+    prior = next(m for m in links if m["instance_id"] == red.id)
+    r.wait(1)
+    v.before_tool()
+    refreshed = r.remeasure(red.id)
+    link, = v.after_tool()["measurement_evidence"]
+    assert refreshed.id == red.id != blue.id and refreshed.seq > red.seq
+    assert link["current_eligible"] and link["prior_measurement_id"] == prior["measurement_id"]
+    assert link["selection"] == "remeasure" and link["binding_id"] is None
+    for invalid in (True, str(red.id), 99999):
+        with pytest.raises(CallFailed, match="Thing.id"):
+            r.remeasure(invalid)

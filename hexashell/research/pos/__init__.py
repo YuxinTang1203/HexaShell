@@ -106,7 +106,14 @@ assumptions, preserve source IDs and inspect missing values before numerical cal
 Local progress and evidence update after each tool. Start from the task and images.
 Use task-root until a reviewed subgoal is available. An independent review may run
 after a current measurement, failure or stalled progress. Use fresh action feedback.
-Read decision with belief. Compare the open goal and knowledge gaps with newer
+After motion the executor view omits old world records. Keep the goal, but recheck
+identities and relative placements before acting on old coordinates. A release_check
+lists unverified releases by arm. For need_view, show a fresh unobstructed robot.look()
+after withdrawal. For inspect_view, compare the intended instance and destination in
+the listed images. If displaced, remeasure both before correction. If obscured, keep
+the gap open and change view. A release or an image alone cannot establish placement.
+Read decision with belief.
+Compare the open goal and knowledge gaps with newer
 results before choosing an action. Check the previous expectation against what
 actually happened. Treat intent and reviewer concerns as questions, never as
 evidence. If a critical fact is still missing, target that fact in your next
@@ -234,6 +241,14 @@ observation. A newer result supersedes any previous next-step advice.
             # not establish a fact, and grow with every observation.
             state.pop("evidence_review", None)
             state["decision"] = self._decision()
+            if self.committed_epoch is not None and self.committed_epoch != self.motion_epoch:
+                # Keep the complete belief for independent review. In the
+                # executor view even an entity name can encode a stale pose.
+                world = state["belief"].pop("world")
+                state["historical_world"] = {
+                    "motion_epoch": self.committed_epoch,
+                    "entity_ids": [entity["id"] for entity in world["entities"]],
+                }
             if not self.revision and self.last_status == "uninitialized":
                 state["status"] = "local_tracking"
         return state
@@ -514,7 +529,7 @@ observation. A newer result supersedes any previous next-step advice.
         }
 
     def runtime_context(self):
-        """Project the latest public results. POS_CONTEXT already carries the complete belief."""
+        """Project the latest public results alongside the reviewed task gaps."""
         view = self.decision_context()
         handoff = {
             k: view[k]
@@ -598,7 +613,7 @@ observation. A newer result supersedes any previous next-step advice.
         """Expose measurements and actuation in call order without modifying audited world facts."""
         eid = f"obs-{self.sequence}"
         for i, record in enumerate(records):
-            if record.tool not in ("measure", "openvl_locate_candidate", "locate_candidate"):
+            if record.tool not in ("measure", "openvl_remeasure", "openvl_locate_candidate", "locate_candidate"):
                 continue
             summary = record.summary
             if summary.get("id"):

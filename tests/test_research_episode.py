@@ -574,3 +574,105 @@ def test_instance_id_refresh_replaces_geometry_and_reaches_pos(run):
     assert json.loads(handoff)["latest_measurement"]["current_eligible"]
     assert json.loads(state.removeprefix("POS_CONTEXT\n"))["decision"]["unreviewed_measurement"] == "obs-2"
     assert result["research"]["gaph"]["agp_opened"] == 1 and result["step"] == 1
+
+
+def test_long_episode_review_reserve_and_pacing():
+    from types import SimpleNamespace
+    from hexashell.research.pos import Pos
+
+    pos = Pos("Move objects", {}, lambda _: None, adaptive=True)
+    ep = SimpleNamespace(rec=SimpleNamespace(event=lambda _: None), tokens={}, turns=12,
+                         s=episode.Settings(research_max_requests=100), gateway=SimpleNamespace())
+    m = Maintenance(ep, pos)
+    assert m.proactive_limit == 10 and m._trigger() == "long_interval"
+    m.rounds = 1
+    assert m._trigger() is None
+    ep.turns = 20
+    assert m._trigger() == "long_interval"
+    m.proactive_attempts = 8
+    assert not m._review_room("long_interval") and m._review_room("empty_grasp")
+    m.proactive_attempts = 10
+    assert not m._review_room("empty_grasp")
+
+
+@pytest.fixture
+def synthetic_hold(scene_and_table, monkeypatch):
+    _, table = scene_and_table
+    move = table.apply
+
+    def synthetic_contact(action):
+        move(action)
+        table.grip["left"] = max(.4, table.grip["left"])
+
+    monkeypatch.setattr(table, "apply", synthetic_contact)
+
+
+def test_release_feedback_survives_retreat_and_requires_visible_outcome(run, synthetic_hold):
+    """Exercise the real host, proxy, driver and image handoff with synthetic finger readings."""
+    pytest.importorskip("openvlharness")
+    result, asked, events, _ = run([
+        [fakes.python_call("o = robot.measure('red block'); assert o.found")],
+        [fakes.python_call("assert robot.fast_grasp(o); assert robot.gripper('left','close').holding")],
+        [fakes.python_call("robot.look('head'); robot.gripper('left','open')"),
+         fakes.python_call("robot.wait(1)")],
+        [fakes.python_call("robot.look('head'); robot.wait(1)")],
+        [fakes.finish_call("success")],
+        [fakes.python_call("robot.look('head')")],
+        [fakes.python_call("t = robot.remeasure(o.id); assert t.found and t.id == o.id")],
+        [fakes.finish_call("success")],
+        submit(candidate("obs-7-image-0")), submit(final_review("obs-7-image-0")),
+    ], research_max_requests=12)
+    contexts = [json.loads(e["context"].splitlines()[1]) for e in events if e["kind"] == "research_context"]
+    assert contexts[1]["grasp_guidance"] and "release_check" not in contexts[2]
+    for state in contexts[3:6]:
+        check, = state["release_check"]
+        assert check["phase"] == "need_view" and not check["images"]
+        assert check["held_report"] == "obs-2" and check["release_report"] == "obs-3"
+    check, = contexts[6]["release_check"]
+    assert check["phase"] == "inspect_view" and check["images"] == ["obs-7-image-0"]
+    assert "release_check" not in contexts[7]
+    assert contexts[7]["decision"]["unreviewed_measurement"] == "obs-8"
+    assert [e["approved"] for e in events if e["kind"] == "progress_completion_audit"] == [False, True]
+    for tools, messages in asked[-2:]:
+        assert tools == ["submit_harness_state"]
+        payload = json.loads(messages[1]["content"][0]["text"].split("\nAttached image")[0])
+        assert "release_check" not in payload and "grasp_guidance" not in payload
+    assert result["finish"]["status"] == "success" and not result["success"]
+    assert result["research"]["maintenance_calls"] == 2
+
+
+def test_empty_grip_recovery_visible_after_more_tools_in_same_reply(run):
+    result, _, events, _ = run([
+        [fakes.python_call("robot.gripper('left','close'); robot.gripper('left','open')")],
+        [fakes.python_call("robot.gripper('left','shut')"), fakes.python_call("robot.look('head')")],
+        [fakes.python_call("robot.wait(1)")],
+        [fakes.finish_call()],
+    ], "pos", research_max_requests=9)
+    contexts = [json.loads(e["context"].splitlines()[1]) for e in events if e["kind"] == "research_context"]
+    assert contexts[2]["execution_feedback"]["calls"] == [0, 2]
+    assert "execution_feedback" not in contexts[3]
+    assert result["research"]["maintenance_calls"] == 0
+
+
+@pytest.mark.parametrize("obscure", [False, True])
+def test_release_review_only_references_attached_views(run, synthetic_hold, obscure):
+    pytest.importorskip("openvlharness")
+    tools = [fakes.python_call("assert robot.gripper('left','close').holding; "
+                               "robot.gripper('left','open'); robot.look('head')")]
+    if obscure:
+        # The review only receives the latest four images, all annotated here.
+        tools.append(fakes.python_call("for _ in range(4): robot.look('head',grid=True)"))
+    tools.append(fakes.python_call("assert robot.measure('red block').found"))
+    result, asked, events, _ = run([
+        tools, submit(candidate("obs-3" if obscure else "obs-2")), submit(audit()), [fakes.finish_call()]
+    ], research_max_requests=32)
+    assert result["research"]["maintenance_calls"] == 2
+    executor, = [e for e in events if e["kind"] == "release_check"]
+    assert executor["checks"][0]["images"] == ["obs-1-image-0"]
+    for tool_names, messages in asked[1:3]:
+        assert tool_names == ["submit_harness_state"]
+        payload = json.loads(messages[1]["content"][0]["text"].split("\nAttached image")[0])
+        check, = payload["release_check"]
+        assert check["images"] == ([] if obscure else ["obs-1-image-0"])
+        assert check["phase"] == ("need_view" if obscure else "inspect_view")
+        assert set(check["images"]).issubset(payload["evidence_delivery"]["attached_image_ids"])

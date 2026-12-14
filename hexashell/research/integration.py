@@ -28,6 +28,7 @@ def _arguments(name, args, kwargs):
         "gaph_fast": ("instance_id",),
         "gaph_agp": ("instance_id",),
         "measure": ("target",),
+        "openvl_remeasure": ("instance_id",),
         "openvl_locate_candidate": ("binding_id", "candidate_number"),
         "look": ("cams",),
         "find": ("cam", "text"),
@@ -60,6 +61,7 @@ def _summary(value):
         "angles",
         "holding",
         "opening",
+        "goal",
         "width_m",
         "refused",
         "dry_run",
@@ -136,6 +138,7 @@ class Research:
                         entry.update(current_eligible=False, timing="lagged initial frame")
                         entry["capture_source"]["current_at_delivery"] = False
         self.maintenance = Maintenance(ep, self.pos)
+        self.awaiting_answer = False
         self.execution = ExecutionFeedback() if self.maintenance.adaptive else None
         self.log(dict(kind="research_initialized", modules=sorted(selected), motion=s.motion))
 
@@ -153,12 +156,28 @@ class Research:
             self.gaph_stats["hints"] += len(hints)
             self.measured.clear()
         if self.pos:
-            signal = self.execution.signal if self.execution else None
-            self.maintenance.run(signal=signal, hints=hints)
+            self.awaiting_answer = True
+            signal, checks = None, []
+            if self.execution:
+                signal = self.execution.pending_repeat or self.execution.signal
+                if self.execution.releases:
+                    visible = {part["_picture"] for msg in self.ep.conv.messages
+                               if isinstance(msg.get("content"), list) for part in msg["content"]
+                               if "_picture" in part}
+                    checks = self.execution.release_checks(self.pos, visible)
+            self.maintenance.run(signal=signal, hints=hints, checks=checks)
             # Replace the current view instead of accumulating full belief snapshots in history.
             state = self.pos.executor_state()
             if signal:
                 state["execution_feedback"] = signal
+                if self.gaph and signal.get("outcome") == "empty_grasp":
+                    state["grip_check"] = (
+                        "After a fresh measurement o, check robot.agp(o).grip_section() at the proposed "
+                        "contact. A mask slice cannot confirm identity, depth or a secure grasp."
+                    )
+            if checks:
+                state["release_check"] = checks
+                self.log(dict(kind="release_check", sequence=self.pos.sequence, checks=checks))
             if hints:
                 state["grasp_guidance"] = hints
             if self.maintenance.limit:
@@ -237,6 +256,9 @@ class Research:
 
     def answer(self, name, args):
         """Return None to keep the native finish or unknown-tool handling."""
+        if self.execution and self.awaiting_answer:
+            self.awaiting_answer = False
+            self.execution.answered()
         if name == "finish":
             if self.pos:
                 try:
@@ -244,8 +266,6 @@ class Research:
                 except ValueError as exc:
                     return str(exc)
                 if not immediate:
-                    if self.execution:
-                        self.execution.signal = None
                     if self.pos.adaptive and not self.pos.has_current_image():
                         self.pos.cancel_finish("Show a current raw camera view with robot.look() after motion.")
                     elif not self.maintenance.run(final=True):
@@ -296,6 +316,7 @@ class Research:
                         source["current_at_delivery"] = False
                     if not ctx.get("current_camera_pixels") or ctx.get("pictures_behind", 0):
                         source["current_at_delivery"] = False
+                source["picture"] = pic.number
                 delivered.append((pic.caption, pic.data, source))
             start = len(self.pos.records)
             progress = self.pos.after_cell(

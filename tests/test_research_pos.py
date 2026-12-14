@@ -645,3 +645,28 @@ def test_question_reference_never_substitutes_for_an_achievement_or_authorizes_a
     review["directive"]["goal_id"] = "unknown"
     pos.before_request(Script(state, review))
     assert "observation_focus" not in pos.executor_state()["decision"] and not pos.directive
+
+
+def test_motion_hides_stale_world_but_keeps_goals_and_review_registry(pos):
+    pos.adaptive = True
+    pos.before_request(Script(candidate(), audit()))
+    assert "world" in pos.executor_state()["belief"]
+    pos.begin_cell()
+    pos.after_cell("moved", [{"name": "goto", "stateful": True, "summary": {"reached": True}}])
+    view = pos.executor_state()
+    assert "world" not in view["belief"] and view["historical_world"]["entity_ids"] == ["block"]
+    assert view["belief"]["achievement"] == pos.belief["achievement"]
+    assert pos.belief["world"]["states"][0]["status"] == "uncertain"
+    assert "obs-0-image-0" in pos.evidence
+
+
+def test_explicit_refresh_is_not_completion_evidence(pos):
+    pos.begin_cell()
+    pos.after_cell("hidden estimate", [dict(name="openvl_remeasure", summary=dict(
+        found=True, id=9, center_xyz=[.013, .25, .89], current_at_measurement=True))])
+    assert pos.latest_measurement["id"] == 9
+    pos.request_finish({"status":"success", "summary":"done"})
+    script = Script(None)
+    pos.before_request(script)
+    body = json.dumps(script.calls[0]["payload"]["new_evidence"])
+    assert "hidden estimate" not in body and "center_xyz" not in body

@@ -635,6 +635,15 @@ class OpenVL:
                                 before.step, state, motion)
 
     def _dispatch(self, name, args, kwargs):
+        if name == "openvl_remeasure":
+            identity, = args
+            if type(identity) is not int or identity not in self._last_measurement:
+                raise ValueError("Expected a saved Thing.id. Use locate_candidate for numbered masks.")
+            matches = [t for t in self.host._need_scene().things() if t.id == identity]
+            if len(matches) != 1:
+                raise ValueError("Instance no longer unique in the scene. Select a fresh mask.")
+            # Use the native refresh and provenance path, never return the cached pose.
+            return self._dispatch("measure", (matches[0],), kwargs)
         if name.startswith("openvl_"):
             functions = {"openvl_visual_candidate": self.visual_candidate,
                          "openvl_visual_project": self.visual_project,
@@ -678,7 +687,8 @@ class OpenVL:
                     known = self.host.scene.things()
                     if (target != self._refresh_id or len(known) != 1 or known[0].id != target
                             or set(self._last_measurement) != {target}):
-                        raise ValueError("Pass the measured Thing to robot.measure(o). For a numbered mask "
+                        raise ValueError("Pass the measured Thing to robot.measure(o), or use "
+                                         "robot.remeasure(saved_thing_id). For a numbered mask "
                                          "use robot.locate_candidate(binding_id, n).")
                     self.event("instance_id_resolved", instance_id=target,
                                prior_measurement_id=self._last_measurement[target])

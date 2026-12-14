@@ -325,3 +325,15 @@ def test_hints_differentiate_lift_and_local_width(native):
     hint = gaph.hint(o)
     assert "retention" in hint and "fast_grasp(" not in hint
     assert host.driver.actions == 0
+
+
+def test_hint_uses_registered_section_without_opening_or_changing_workspace(native):
+    robot, host, gaph, log = native
+    block = robot.measure("red block")
+    hint = gaph.hint(block)
+    assert "Conditional mask slice" in hint and "minimum side margin" in hint
+    assert not gaph._versions and [e["kind"] for e in log] == ["gaph_initialized"]
+    section = robot.agp(block).grip_section()
+    assert f"width {section['projected_width_m']*1000:.1f} mm" in hint
+    assert f"margin {section['min_side_margin_m']*1000:.1f} mm" in hint
+    assert host.driver.actions == 0

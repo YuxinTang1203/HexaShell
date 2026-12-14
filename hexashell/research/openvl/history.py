@@ -97,7 +97,7 @@ class PassiveVisualHistory:
                              environment_steps_before=before, environment_steps=current,
                              historical_evidence_context=contextual, target_association="unknown",
                              result_use="not_inferred_from_temporal_proximity")
-        elif name in ("find", "measure", "to_pixel", "to_world", "camera", "openvl_locate_candidate"):
+        elif name in ("find", "measure", "to_pixel", "to_world", "camera", "openvl_locate_candidate", "openvl_remeasure"):
             # Keep structured geometry but avoid duplicating whole mask and image arrays.
             reading = f"measure_{index}"
             links = [reading] if reading in self.aliases else []

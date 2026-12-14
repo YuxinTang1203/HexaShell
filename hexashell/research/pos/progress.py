@@ -11,6 +11,7 @@ pick/place primitive, no oracle scene predicates, no extra model allowance.
 import copy
 import json
 
+from ..execution import grip_reports
 from .memory import BeliefMemory
 from .schedule import FreshnessSchedule
 
@@ -255,6 +256,7 @@ class ProgressLite(BeliefMemory):
                         "measure",
                         "locate_candidate",
                         "openvl_locate_candidate",
+                        "openvl_remeasure",
                         "openvl_visual_project",
                         "gaph_fast",
                         "gaph_agp",
@@ -442,11 +444,7 @@ class ProgressLite(BeliefMemory):
             return "tool_error"
         if any(m.get("reached") is False for m in results):
             return "motion_shortfall"
-        if (
-            r.tool == "gripper"
-            and r.kwargs.get("opening") in ("close", 0)
-            and r.summary.get("holding") is False
-        ):
+        if any(closing and holding is False for _, closing, holding in grip_reports(r)):
             return "empty_grasp"
         return None
 

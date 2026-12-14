@@ -16,8 +16,8 @@ OpenVL visual evidence
   Never replay earlier actions in a stopped cell.
 * Keep the returned Thing o. After a viewpoint change, refresh with
   o = robot.measure(o, cams='auto') and check o.found and o.views. Pass a Thing,
-  not an integer id. To recover a saved id, use next(t for t in robot.things
-  if t.id == saved_id). The list is zero-based and its indices are not ids.
+  not an integer id. With a previously saved Thing.id use robot.remeasure(saved_id),
+  even with multiple objects. Never pass a candidate number or list index as a Thing.id.
   A refresh may revise the geometry. If the match is uncertain, inspect the
   new masks. An old binding or a shared label cannot prove current identity.
 * robot.visual_candidate(binding_id, n) returns an interior pixel in the original

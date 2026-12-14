@@ -152,7 +152,10 @@ class Maintenance:
             raise ValueError("Invalid PoS budget fraction, stage duration or research request limit")
         if self.adaptive and self.limit:
             # Reserve a belief + independent review for explicit completion.
-            self.proactive_limit = max(0, int(self.limit * s.pos_budget_fraction) - 2)
+            # A review replays many observations. Keep short runs unchanged,
+            # but don't scale this repeated cost linearly at 20% on long runs.
+            self.proactive_limit = min(max(4, self.limit // 10),
+                                       max(0, int(self.limit * s.pos_budget_fraction) - 2))
         self.budget = 0.0 if s.script else s.budget_s * s.pos_budget_fraction
         # Permit an initial pair and a reserved final review even on short episodes.
         self.stage = min(s.request_timeout_s, s.pos_stage_s or min(120.0, self.budget / 6))
@@ -202,11 +205,21 @@ class Maintenance:
                 return "first_measurement"
         if min(pos.no_execution_cells, turns) >= 6:
             return "observation_stall"
-        if turns >= 12:
+        if turns >= (20 if self.rounds else 12):
             return "long_interval"
         return None
 
-    def run(self, *, final=False, signal=None, hints=()):
+    def _review_room(self, reason):
+        if self.proactive_limit is None:
+            return True
+        left = self.proactive_limit - self.proactive_attempts
+        # Leave room for a belief and an independent audit after a real
+        # execution problem, in addition to the separate completion reserve.
+        if reason in ("long_interval", "observation_stall") and self.rounds:
+            return left >= 4
+        return left >= 2
+
+    def run(self, *, final=False, signal=None, hints=(), checks=()):
         if not self.pos or not self.budget:
             return False
         ep = self.ep
@@ -227,7 +240,7 @@ class Maintenance:
         reserve_time = 2 * self.stage if routine else 0
         allowance = min(plan["allowance_s"], self.budget - self.spent - reserve_time,
                         remaining - planner * self.stage)
-        room = not routine or self.proactive_limit is None or self.proactive_attempts + 2 <= self.proactive_limit
+        room = not routine or self._review_room(reason)
         due = (plan["due"] and (not routine or reason is not None) and room
                and allowance >= (2 if final else 2 * self.stage) and self.available(2 + planner))
         self.log(dict(kind="pos_schedule", final=final, admitted=due, event=reason,
@@ -241,6 +254,10 @@ class Maintenance:
         if routine:
             if signal:
                 self.review_input["execution_feedback"] = signal
+            if checks:
+                # Each reviewer gets its own attachment set. Never cite a view
+                # just because the executor saw it.
+                self.review_input["release_check"] = checks
             if hints:
                 self.review_input["grasp_guidance"] = hints
         try:
@@ -285,9 +302,24 @@ class Maintenance:
         }
         if self.adaptive:
             prompt += " available_evidence lists only IDs not already in new_evidence or referenced_evidence."
+            if role in ("pos_belief", "pos_repair"):
+                prompt += (
+                    " Use only IDs in eligible_current_evidence to support a current state or relation. "
+                    "After movement omit routine arm poses and stale coordinates. Keep uncertain "
+                    "identities separate. Use one record per entity/property. State remaining task "
+                    "outcomes without hard-coding an old grasp pose or a proposed action into the goal."
+                )
             payload = compact_evidence(payload)
             if self.review_input:
                 payload.update(self.review_input)
+                if "release_check" in payload:
+                    shown = payload["evidence_delivery"]["attached_image_ids"]
+                    payload["release_check"] = [
+                        dict(check, images=refs, phase="inspect_view" if refs else "need_view")
+                        for check in payload["release_check"]
+                        for refs in [[ref for ref in check["images"] if ref in shown]]
+                    ]
+                    prompt += " Release reports do not establish placement. Check the required relation in attached views."
                 prompt += (" Grasp suggestions and execution patterns are advisory, never physical evidence. "
                            "Choose the next step for the active gap. Preserve uncertainty about target identity "
                            "or support when only an estimate is available. Use only available robot methods.")

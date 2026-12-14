@@ -19,6 +19,10 @@ class ProjectionResult(dict):
 
 
 class OpenVLMixin:
+    def remeasure(self, instance_id, *, cams="auto"):
+        """Refresh a previously measured Thing ID, never a candidate number or list index."""
+        return self._call("openvl_remeasure", (instance_id,), {"cams": cams})
+
     def measure(self, target, *, cams="auto"):
         """Measure current words, Mask, pixel, masks or previous Thing. Ambiguous words need a choice."""
         try:

@@ -69,3 +69,110 @@ def test_changed_estimates_do_not_count_as_identical_observations():
         assert feed(measure) is None
     assert feed(measure) is None
     assert feed(measure)["pattern"] == "observation_cycle"
+
+
+def test_empty_closes_survive_repositioning_but_not_a_hold_or_long_gap():
+    _, feed = trace()
+    def grip(holding, arm="left", opening="close"):
+        return dict(name="gripper", stateful=True, kwargs=dict(arm=arm, opening=opening),
+                    summary=dict(holding=holding, steps_used=5))
+    move = dict(name="goto", stateful=True, kwargs={"arm": "left"}, summary={"reached": True})
+    assert feed(grip(False)) is None
+    feed(move)
+    feed(grip(False, opening="open"))
+    assert feed(grip(False, "right")) is None
+    signal = feed(grip(False))
+    assert signal["observations"] == ["obs-1", "obs-5"]
+    assert signal["arm"] == "left" and signal["outcome"] == "empty_grasp"
+    feed(grip(True))
+    assert feed(grip(False)) is None
+    for _ in range(6):
+        feed(move)
+    assert feed(grip(False)) is None
+
+
+def test_release_reminder_follows_actual_hold_once_and_excludes_drops():
+    pos = Pos("pick and place", {}, lambda _: None, adaptive=True)
+    monitor = ExecutionFeedback()
+    def observe(tool, params, **summary):
+        pos.begin_cell()
+        pos.after_cell("", [dict(name=tool, stateful=True, kwargs=dict(arm="left", **params), summary=summary)])
+        monitor.observe(pos, pos.records[-1:], 0, "python", {})
+        return monitor.releases.get("left")
+    assert not observe("gripper", {"opening": "open"}, holding=False)
+    observe("gripper", {"opening": "close"}, holding=True)
+    observe("goto", {}, reached=True)
+    check = observe("gripper", {"opening": "open"}, holding=False)
+    assert check["held_report"] == "obs-2" and check["release_report"] == "obs-4"
+    assert observe("goto", {}, reached=True) == check
+    assert monitor.release_checks(pos, set())[0]["phase"] == "need_view"
+    monitor.answered()
+    assert "left" in monitor.releases
+    pos.begin_cell()
+    pos.after_cell("", [dict(name="look")], [("head", b"fresh",
+        dict(call=0, current_at_delivery=True, picture=5))])
+    assert monitor.release_checks(pos, {4})[0]["phase"] == "need_view"
+    assert monitor.release_checks(pos, {5})[0]["images"] == ["obs-6-image-0"]
+    monitor.answered()
+    assert not monitor.releases
+    observe("gripper", {"opening": "close"}, holding=True)
+    observe("goto", {}, dropped=True)
+    assert not observe("gripper", {"opening": "open"}, holding=False)
+    assert not pos.approved and not pos.revision
+
+
+def test_rejected_pose_variations_are_same_outcome_not_identical_motion():
+    _, feed = trace()
+    def refusal(z):
+        return dict(name="goto", kwargs={"arm": "left", "xyz": [0, 0, z]}, error="NotExecuted: unreachable")
+    assert not feed(refusal(.95))
+    assert feed(refusal(.93))["pattern"] == "repeated_outcome"
+
+
+def test_both_and_unknown_drop_never_attribute_a_later_release_to_a_lost_hold():
+    pos = Pos("two arms", {}, lambda _: None, adaptive=True)
+    monitor = ExecutionFeedback()
+
+    def send(**fields):
+        pos.begin_cell()
+        pos.after_cell("", [dict(name="both", stateful=True, **fields)])
+        monitor.observe(pos, pos.records[-1:], 0, "python", {})
+
+    close = dict(holding=True, goal=.04)
+    opened = dict(holding=False, goal=.8)
+    send(summary=dict(left=close, right=close))
+    send(summary=dict(left=dict(dropped=True), right=opened))
+    send(summary=dict(left=opened))
+    assert list(monitor.releases) == ["right"]
+    send(summary=dict(left=close, right=close))
+    send(error="Dropped: slip with both arms moving")
+    send(summary=dict(left=opened, right=opened))
+    assert monitor.releases["right"]["release_report"] == "obs-2"
+    assert "left" not in monitor.releases
+    send(summary=dict(left=close, right=close))
+    send(summary=dict(left=opened, right=opened))
+    assert {item["arm"] for item in monitor.release_checks(pos, set())} == {"left", "right"}
+    assert not pos.approved
+
+
+def test_repeat_reaches_decision_after_extra_cell_and_resets_on_actual_hold():
+    pos = Pos("pick", {}, lambda _: None, adaptive=True)
+    monitor = ExecutionFeedback()
+    close = dict(name="gripper", stateful=True, kwargs=dict(arm="right", opening="shut"),
+                 summary=dict(holding=False, steps_used=3))
+
+    def send(*records):
+        pos.begin_cell()
+        pos.after_cell("", records)
+        return monitor.observe(pos, pos.records[-len(records):], 0, "python", {})
+
+    signal = send(close, dict(name="goto", stateful=True), close)
+    assert signal["calls"] == [0, 2]
+    assert pos.latest_feedback["last_failure"]["type"] == "empty_grasp"
+    assert not send(dict(name="state"))
+    assert monitor.pending_repeat == signal
+    send(dict(close, summary=dict(holding=True)))
+    assert not monitor.pending_repeat
+    send(dict(close, summary=dict(holding=None)))
+    send(dict(close, kwargs=dict(arm="right", opening="open")))
+    assert not monitor.releases
