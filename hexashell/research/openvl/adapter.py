@@ -242,6 +242,15 @@ class OpenVL:
             views[camera] = ref
         self._remember_measurement(thing, selection, next(iter(views.values()), None), views=views)
 
+    def measurement_source(self, thing):
+        """Only the exact call can supply a binding to the object ledger."""
+        if self._measurements:
+            row = self._measurements[-1]
+            if (row["measurement_id"] == f"measure_{self.history.call_index}"
+                    and row["instance_id"] == thing.id):
+                return dict(row)
+        return {}
+
     def _remember_measurement(self, thing, selection, frame_id, binding=None, number=None, views=None):
         frame = self.frames.get(frame_id, {})
         record = dict(measurement_id=f"measure_{self.history.call_index}", selection=selection,

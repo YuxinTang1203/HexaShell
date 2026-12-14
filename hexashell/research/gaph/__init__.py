@@ -34,6 +34,15 @@ w.triangulate(pair_id,rc_a,rc_b) requires corresponding points. Both return ['xy
 or w.slice_points. Motion or new measurements invalidate w. A plan is a static copy.
 """
 
+TASK_GUIDE = """
+For ambiguous or failed grasps, print(robot.task_geometry(o, arm='left')). It ranks vertical
+candidates by mask margins, prior failures and two-leg IK. Preview again from the actual pose.
+For two freshly measured objects use robot.task_geometry(o,'stack',reference=base) for
+offset, overlap and support estimates, or 'compare_size' with metric='height', 'length',
+'width' or 'volume'. A box fit is not proof of contact, stability, identity or task success.
+If status is needs_observation, obtain a clearer view before relying on the estimates.
+"""
+
 
 class Gaph:
     """One per episode. Only server-side Scene records can supply geometry."""
@@ -43,18 +52,27 @@ class Gaph:
         self.log = log
         self._versions = {}
         self._failed = {}
+        self.failure_history = None
         self.log(dict(kind="gaph_initialized", options=dict(profile="minimal", motion="hexashell")))
 
     def dispatch(self, name, args, kwargs):
         from ...kernel.host import CallFailed
 
-        method = {"gaph_fast": self._fast, "gaph_agp": self._agp, "gaph_check": self._check}.get(name)
+        method = {"gaph_fast": self._fast, "gaph_agp": self._agp, "gaph_check": self._check,
+                  "gaph_query": self._query}.get(name)
         if method is None:
             raise CallFailed("RobotError", f"Unknown GAPH operation {name!r}")
         try:
             return method(*args, **kwargs)
         except (ValueError, TypeError) as exc:
             raise CallFailed("TypeError" if isinstance(exc, TypeError) else "ValueError", str(exc)) from None
+
+    def _query(self, identity, **kwargs):
+        from .query import task_geometry
+
+        result = task_geometry(self, self._current(identity), **kwargs)
+        self.log(dict(kind="gaph_query", **result))
+        return result
 
     def measured(self, result):
         """Failed remeasurements can leave the last good Thing in Scene.records."""

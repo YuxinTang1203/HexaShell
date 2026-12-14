@@ -73,6 +73,8 @@ class Pos(ProgressLite):
         self.review_goal = None
         self.attempt_revision = None
         self.last_intent = None
+        self.effect_review = False
+        self.audited_effect = None
         self.review_concern = None
         self._log("composition_initialized", visual=visual, options=self.options)
 
@@ -253,6 +255,32 @@ observation. A newer result supersedes any previous next-step advice.
                 state["status"] = "local_tracking"
         return state
 
+    def response_schema(self, role):
+        schema = super().response_schema(role)
+        if self.effect_review and role == "pos_sentinel" and not self.finish_requested:
+            schema["properties"]["effect"] = {
+                "type": "object", "additionalProperties": False,
+                "properties": {
+                    "goal": {"type": "string", "maxLength": 160},
+                    "status": {"type": "string", "enum": ["satisfied", "violated", "unknown"]},
+                    "evidence": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+                    "reason": {"type": "string", "minLength": 1, "maxLength": 240}
+                },
+                "required": ["goal", "status", "evidence", "reason"],
+            }
+        return schema
+
+    def _effect(self, report, shown):
+        """Effects are optional, have no authority over finish, and do not remove any obligations."""
+        if not isinstance(report, dict) or not report.get("accepted"):
+            return None
+        effect = report.get("effect")
+        if not self.active or not isinstance(effect, dict) or effect.get("goal") != self.active:
+            return None
+        return dict(self._completion_verdict({"completion": effect}, {
+            "evidence_delivery": {"attached_image_ids": shown}
+        }), goal=self.active, epoch=self.motion_epoch)
+
     def before_request(self, model_call):
         if not self.pending:
             return ""
@@ -260,7 +288,11 @@ observation. A newer result supersedes any previous next-step advice.
         if self.adaptive:
             self.directive = None
 
+        self.audited_effect = None
+        pending_effect = None
+
         def contract_call(**kwargs):
+            nonlocal pending_effect
             # The tool already carries the entire schema. Keep its cross-array
             # constraint explicit without rendering a second schema in prose.
             if self.adaptive:
@@ -282,7 +314,19 @@ observation. A newer result supersedes any previous next-step advice.
                 # Same delivered evidence for belief, repair and independent
                 # review. This is an input bridge, never a world-state rewrite.
                 kwargs["payload"] = {**kwargs["payload"], "openvl_pos_handoff": self.visual_handoff()}
-            return model_call(**kwargs)
+            assess = (self.adaptive and self.effect_review and not self.finish_requested
+                      and kwargs["role"] == "pos_sentinel")
+            if assess:
+                kwargs["prompt"] += (
+                    " Audit task_progress.active separately in effect={goal,status,evidence,reason}."
+                    " Satisfied means that exact achievement is visibly established, including the whole"
+                    " task for a root goal. Use only attached current raw image IDs. For ambiguous"
+                    " identity, occlusion or projected geometry alone report unknown. Preserve open goals."
+                )
+            report = model_call(**kwargs)
+            if assess:
+                pending_effect = self._effect(report, shown)
+            return report
 
         attempted_evidence = list(self.pending)
         try:
@@ -303,6 +347,15 @@ observation. A newer result supersedes any previous next-step advice.
                         original_ids_and_source_times_unchanged=True,
                     )
         if self.revision > revision:
+            if pending_effect and self.last_status == "committed":
+                # A renamed or still open gap is not an independently achieved subgoal.
+                open_ids = {row["id"] for row in self.belief["achievement"]}
+                goal = pending_effect["goal"]
+                if pending_effect["status"] == "satisfied" and (
+                    goal in open_ids or goal in ("task-root", "a-root") and open_ids
+                ):
+                    pending_effect = None
+                self.audited_effect = pending_effect
             self.committed_sequence = self.sequence
             self.committed_epoch = self.motion_epoch
             if self.adaptive:

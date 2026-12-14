@@ -131,7 +131,7 @@ class Maintenance:
         self.pos = pos
         self.log = episode.rec.event
         s = episode.s
-        self.limit = s.research_max_requests
+        self.limit = getattr(s, "paired_request_limit", 0) or s.research_max_requests
         self.adaptive = bool(pos and getattr(s, "pos_adaptive", False))
         self.proactive_attempts = 0
         self.proactive_limit = None
@@ -219,7 +219,7 @@ class Maintenance:
             return left >= 4
         return left >= 2
 
-    def run(self, *, final=False, signal=None, hints=(), checks=()):
+    def run(self, *, final=False, signal=None, hints=(), checks=(), intervention=None):
         if not self.pos or not self.budget:
             return False
         ep = self.ep
@@ -235,6 +235,14 @@ class Maintenance:
         )
         routine = self.adaptive and not final
         reason = self._trigger(signal) if routine else plan["trigger"]
+        if routine and intervention:
+            decision = intervention["next"]
+            # Keep one checkpoint for long runs. Ordinary first measurements
+            # and isolated failures can be handled locally without a model.
+            if decision["request_review"] and self.pos.pending:
+                reason = decision["reason"]
+            elif reason not in ("long_interval", "observation_stall"):
+                reason = None
         # The next execution request and a possible final chain stay available.
         planner = 0 if final else (3 if routine else 1)
         reserve_time = 2 * self.stage if routine else 0
@@ -252,6 +260,8 @@ class Maintenance:
         self.proactive = routine
         self.last_review_turn = ep.turns
         if routine:
+            if intervention:
+                self.review_input["attempt_feedback"] = intervention["attempt"]
             if signal:
                 self.review_input["execution_feedback"] = signal
             if checks:

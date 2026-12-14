@@ -123,6 +123,8 @@ class Settings:
     script: str = ""
     #: Optional research stack for RoboDojo. See docs/research_zh.md.
     research: str = "off"
+    paired_request_limit: int = 0  # matched HTTP cap for ablations, including native runs
+    recovery_policy: str = ""  # optional offline fit, adaptive only
     qwen_no_thinking: bool = False  # optional OpenAI-compatible Qwen sampling preset
     research_max_requests: int = 0  # HTTP attempts across all roles, 0 = no additional limit
     pos_adaptive: bool = True  # local tracking first, model review on demand
@@ -243,6 +245,15 @@ class Episode:
         from ..research import modules
         selected = modules(s.research)
         dispatch = session.dispatch
+        if s.paired_request_limit < 0:
+            raise ValueError("paired_request_limit cannot be negative")
+        if s.paired_request_limit and not selected:
+            self.native_attempts = 0
+            def admit_native():
+                if self.native_attempts >= s.paired_request_limit:
+                    raise GatewayError("Paired request cap reached", "request_limit")
+                self.native_attempts += 1
+            self.gateway.before_attempt = admit_native
         if selected:
             from ..research.integration import Research
             self.research = Research(self, selected)
@@ -586,6 +597,7 @@ class Episode:
             "settings": self._settings_record(), "card": self.used,
             "errors": self.session.errors + self.errors, "hexashell": __version__,
             **self.session.report(self.finish),
+            **({"http_attempts": self.native_attempts} if hasattr(self, "native_attempts") else {}),
             **(self.research.report() if self.research else {}),
         }
         try:

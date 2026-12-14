@@ -6,9 +6,11 @@ def modules(profile: str) -> frozenset[str]:
     profile = profile.lower().strip()
     if profile in ("", "off"):
         return frozenset()
+    if profile == "adaptive":
+        return available | {"adaptive"}
     if profile == "full":
         return available
     selected = frozenset(part.strip() for part in profile.split(","))
     if selected - available:
-        raise ValueError("research must be off, full, or a comma-separated subset of pos,openvl,gaph")
+        raise ValueError("research must be off, full, adaptive, or a comma-separated subset of pos,openvl,gaph")
     return selected

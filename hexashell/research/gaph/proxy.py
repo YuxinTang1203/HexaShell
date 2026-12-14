@@ -18,6 +18,11 @@ class GaphMixin:
         """An editable, unchecked top grip or None. Use robot.goto(**p['pregrasp']) etc."""
         return self._call("gaph_fast", (_id(thing_or_id),), dict(arm=arm))
 
+    def task_geometry(self, target, operation="grasp", *, reference=None, arm=None, metric="height", limit=3):
+        """Conditional grasp candidates, relative placement or size of fresh Scene instances."""
+        return self._call("gaph_query", (_id(target),),
+                          dict(operation=operation, reference=_id(reference), arm=arm, metric=metric, limit=limit))
+
     def agp(self, thing_or_id):
         """Geometry on the current measurement. Reopen after motion or remeasurement."""
         data = self._call("gaph_agp", (_id(thing_or_id),), {})

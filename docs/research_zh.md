@@ -2,6 +2,8 @@
 
 这个分支以 HexaShell 上游 `7988c6a` 为基础，迁移范围是 RoboDojo 双臂 RGB 配置。三个模块从原项目的 `gaph_minimal.json` 所选实现迁入，共用 HexaShell 的 Episode、沙箱、Scene、SAM3 和 Driver v2。策略进程无需导入 PyRUA。原始项目仅用于可选的新旧结果对照。
 
+新增的 [adaptive 模式](adaptive_zh.md) 将实例记忆、三类进展、几何候选和失败恢复接入同一轮决策。下文的原始 full 配置继续用于对照。统一请求上限 `HEXASHELL_PAIRED_REQUEST_LIMIT` 默认为 0，正值会覆盖下文请求上限并同时约束原生组。
+
 ## 直接运行
 
 在配置好的工作区执行以下命令。第一条使用合成图像和脚本回复，不启动仿真。第二条会调用已配置的在线模型和 SAM3，在 GPU 上运行一次 RoboDojo。
@@ -16,6 +18,7 @@ bash scripts/run_research.sh general_pickup 1 19 0
 
 | 运行方式 | 设置 |
 |---|---|
+| 自适应调度与任务几何 | `HEXASHELL_RESEARCH=adaptive` |
 | PoS + OpenVL + 精简 GAPH | `HEXASHELL_RESEARCH=full` |
 | 任意子集 | 例如 `HEXASHELL_RESEARCH=pos,openvl` 或 `HEXASHELL_RESEARCH=gaph` |
 | 原生智能体 | `HEXASHELL_RESEARCH=off` |

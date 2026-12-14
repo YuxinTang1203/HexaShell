@@ -90,7 +90,9 @@ wrap_up_s: 30.0
 result_dir: results
 
 # Optional RoboDojo research modules. HEXASHELL_RESEARCH=full enables all three.
-research: "off"  # full | off | comma-separated subset of pos,openvl,gaph
+research: "off"  # adaptive | full | off | comma-separated subset of pos,openvl,gaph
+paired_request_limit: 0  # optional matched cap for native and research trials
+recovery_policy: ""  # optional offline JSON counts for adaptive
 qwen_no_thinking: false  # optional Qwen preset, temperature 0 and seed 1700 + eval_seed
 research_max_requests: 0  # shared HTTP cap incl. PoS, retries and compaction (0 = unset)
 pos_adaptive: true  # defer model maintenance until failure, stagnation or final review

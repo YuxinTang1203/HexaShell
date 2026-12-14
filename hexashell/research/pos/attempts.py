@@ -1,0 +1,276 @@
+"""Advisory progress and recovery from public robot events, independent of LLM cadence.
+
+A cell may move, close, retreat and take a picture. Preserve the close result
+across that sequence. Neither a hold report nor a change of pose establishes
+object identity, support, or goal completion. Only the caller's audited goal
+evidence can set progress.goal. A pattern is a prompt to check, never a veto.
+"""
+
+from __future__ import annotations
+
+from collections import Counter, deque
+from copy import deepcopy
+from math import dist, isfinite
+from types import SimpleNamespace
+
+from ..execution import grip_reports
+
+
+_ADVICE = {
+    "empty_grasp": ("observe", "Check target identity and pose after the empty report, including thin material."),
+    "held_unverified": ("verify", "Check that the intended object follows the gripper before transport."),
+    "released_unverified": ("verify", "Inspect the target and support after retreat. Opening alone proves no placement."),
+    "dropped": ("observe", "Relocate the lost object. Recheck the hold and transport path before retrying."),
+    "blocked": ("observe", "Inspect actual contact and clearance before another approach or release."),
+    "unreachable_or_path": ("compute", "Preview a different reachable approach, path or arm."),
+    "tool_error": ("repair", "Correct the tool or code error. Do not replay earlier motions blindly."),
+}
+_FAILURES = {"empty_grasp", "dropped", "blocked", "unreachable_or_path", "tool_error"}
+_ARMS = ("left", "right")
+
+
+def _pose(xyz, yaw):
+    """Use complete, finite realized poses only. Targets and previews do not qualify."""
+    if not isinstance(xyz, (tuple, list)) or len(xyz) != 3:
+        return None
+    if not all(isinstance(x, (int, float)) and isfinite(x) for x in (*xyz, yaw)):
+        return None
+    return dict(xyz=list(xyz), yaw=float(yaw))
+
+
+def _changed(old, new):
+    """Compare realized jaw centers and unoriented closing axes, not command strings."""
+    if not old or not new:
+        return None
+    # Small pose noise is expected. A half turn exchanges the two parallel jaws.
+    turn = abs((new["yaw"] - old["yaw"] + 90) % 180 - 90)
+    return dist(new["xyz"], old["xyz"]) >= .005 or turn >= 10
+
+
+def _failure(error, result):
+    if result.get("dropped") or error.startswith("Dropped:"):
+        return "dropped"
+    if result.get("ik_error") or error.startswith("NotExecuted:"):
+        return "unreachable_or_path"
+    if result.get("blocked") or result.get("refused") or error.startswith("Blocked:"):
+        return "blocked"
+    if error:
+        return "tool_error"
+    if result.get("reached") is False:
+        return "blocked"
+
+
+class AttemptTracker:
+    """Episode-local attribution by goal, object and arm; no evaluator access."""
+
+    def __init__(self):
+        self._recent = deque(maxlen=32)  # attempt boundaries, excludes retreats/observations
+        self._window = deque(maxlen=6)   # cell-level non-progress within the current focus
+        self._poses = {}
+        self._loaded = set()
+        self._state = {}
+        self._counts = Counter(cells=0, info_progress=0, physical_progress=0, goal_progress=0)
+        self._focus = self._focus_goal = None
+        self._credited = set()
+
+    def context(self):
+        return deepcopy(self._state)
+
+    def report(self):
+        return {"cells": 0, **self._counts}
+
+    def credit_goal(self, goal):
+        """Apply a delayed audit without making a fictitious cell or crediting a different goal."""
+        if not self._state or goal in self._credited:
+            return self.context()
+        self._credited.add(goal)
+        self._counts["goal_progress"] += 1
+        self._recent = deque((x for x in self._recent if x["goal"] != goal), maxlen=self._recent.maxlen)
+        if self._state["goal"] == goal:
+            self._window.clear()
+            self._state["progress"]["goal"] = True
+            self._state.update(pattern=None, failures=0, route="act", retry_changed=None,
+                               advice="Review the remaining obligations before selecting the next action.")
+        return self.context()
+
+    def _misses(self, instance_id, arm):
+        """Only unresolved, recent failures. Anonymous attempts have a shorter lifetime."""
+        recovered = set()
+        for r in reversed(self._recent):
+            if self._counts["cells"] - r["cell"] > (6 if instance_id is None else 16):
+                break
+            if r["goal"] != self._focus_goal or str(r["id"]) != str(instance_id):
+                continue
+            if arm is not None and arm != r["arm"]:
+                continue
+            if r["outcome"] in ("held_unverified", "released_unverified", "dropped"):
+                recovered.add(r["arm"])
+            elif r["outcome"] == "empty_grasp" and r["arm"] not in recovered:
+                yield r
+
+    def failures(self, instance_id, arm):
+        """Recent failed contact poses for ranking; never bind an anonymous failure to a Thing."""
+        if instance_id is None or not self._focus:
+            return []
+        rows = [dict(arm=r["arm"], step=r["step"], **r["pose"])
+                for r in self._misses(instance_id, arm) if r["pose"]]
+        return deepcopy(rows[:8][::-1])
+
+    def _events(self, record):
+        """Yield (arm, outcome, realized contact). Handle each part of a simultaneous call."""
+        name = record["name"]
+        result = record.get("summary") or {}
+        args = record.get("kwargs") or {}
+        error = record.get("error") or ""
+        if args.get("dry_run") or result.get("dry_run"):
+            return
+        ran = record.get("stateful", False)
+        arm = args.get("arm", result.get("arm"))
+        if arm not in _ARMS:
+            arm = None
+        arms = _ARMS if name == "both" and not error else (arm,)
+        grips = {side: (closing, held) for side, closing, held in grip_reports(
+            SimpleNamespace(tool=name, summary=result, kwargs=args, stateful=ran, error=error))}
+        for side in arms:
+            part = result.get(side) if name == "both" and not error else result
+            if part is None:
+                continue
+            failure = _failure(error, part)
+            if ran and (name in ("goto", "home") or name == "both" and side not in grips):
+                angles = part.get("angles") or ()
+                pose = _pose(part.get("at"), angles[1] if len(angles) == 3 else None)
+                if side in _ARMS:
+                    self._poses[side] = pose
+                else:
+                    self._poses.clear()
+            if failure:
+                if failure == "dropped":
+                    if side in _ARMS:
+                        self._loaded.discard(side)
+                    else:
+                        self._loaded.clear()
+                yield side, failure, None
+            elif side in _ARMS and side in grips:
+                close, held = grips[side]
+                loaded = side in self._loaded
+                if held is False:
+                    self._loaded.discard(side)
+                if close and held is not None:
+                    pose = _pose(args.get("xyz"), args.get("yaw")) or self._poses.get(side)
+                    if held:
+                        self._loaded.add(side)
+                    yield side, "held_unverified" if held else "empty_grasp", pose
+                elif not close and held is False and loaded:
+                    yield side, "released_unverified", None
+            elif ran and part.get("reached") is True:
+                yield side, "moved", None
+
+    def _attempt(self, goal, target, arm, outcome, pose, step):
+        """Failures persist across approach motions until a different outcome for this operation."""
+        if outcome == "empty_grasp":
+            previous = list(self._misses(target, arm))
+        else:
+            previous = []
+            for item in reversed(self._recent):
+                if self._counts["cells"] - item["cell"] > 6:
+                    break
+                if (item["goal"], item["id"], item["arm"]) != (goal, target, arm):
+                    continue
+                if item["outcome"] != outcome:
+                    break
+                previous.append(item)
+        self._recent.append(dict(goal=goal, id=target, arm=arm, outcome=outcome,
+                                 pose=pose, step=step, cell=self._counts["cells"]))
+        self._counts[outcome] += 1
+        changed = _changed(previous[0]["pose"], pose) if previous and outcome == "empty_grasp" else None
+        if changed is not None:
+            self._counts["changed_retries" if changed else "unchanged_retries"] += 1
+        return (len(previous) + 1 if outcome in _FAILURES else 0), changed
+
+    def _pattern(self, outcome, arm, failures, progress, pose):
+        """Use short windows of observable events, not tentative belief labels."""
+        if progress["goal"] or outcome in ("held_unverified", "released_unverified"):
+            self._window.clear()
+            return None
+        if progress["info"]:
+            self._window.clear()
+        if failures >= 2:
+            return "cycle" if outcome == "empty_grasp" else "static"
+        if progress["info"]:
+            return None
+        xyz = tuple(round(v, 3) for v in pose["xyz"]) if pose else None
+        self._window.append((outcome, arm, xyz))
+        window = list(self._window)
+        for n in (2, 3):
+            if len(window) >= 2 * n and window[-2 * n:-n] == window[-n:] and len(set(window[-n:])) > 1:
+                return "cycle"
+        if len(window) >= 3 and len(set(window[-3:])) == 1 and outcome != "moved":
+            return "static"
+        if len(window) == self._window.maxlen and sum(e[0] == "moved" for e in window) >= 3:
+            return "drift"
+        return None
+
+    def update(self, records, *, goal, instance_id=None, step, evidence=None, error=None):
+        """Record one cell. Only strict true values from the host count as evidence."""
+        self._counts["cells"] += 1
+        self._credited.clear()
+        self._focus_goal = goal
+        evidence = evidence or {}
+        info, verified = evidence.get("info") is True, evidence.get("goal") is True
+        outcome = "observed" if info or records else "idle"
+        arm = changed = pose = None
+        failures = 0
+        target = instance_id
+        for r in records:
+            for side, event, contact in self._events(r):
+                if event == "moved":
+                    if outcome not in _ADVICE:
+                        outcome, arm, pose = event, side, self._poses.get(side)
+                    continue
+                identity = r.get("instance_id", instance_id)
+                if r["name"] == "both":
+                    # A shared focus is not evidence that both arms attempted the same instance.
+                    identity = (r.get("arm_instances") or {}).get(side)
+                n, delta = self._attempt(goal, identity, side, event, contact, r.get("step", step))
+                # A hold on the other arm cannot cancel this arm's failed close.
+                if outcome in _FAILURES and event not in _FAILURES and side != arm:
+                    continue
+                outcome, arm, pose, target = event, side, contact, identity
+                failures, changed = n, delta
+        if error and outcome not in _ADVICE:
+            outcome = "tool_error"
+            failures, changed = self._attempt(goal, target, None, outcome, None, step)
+        progress = dict(info=info, physical=outcome in ("held_unverified", "released_unverified", "moved"),
+                        goal=verified)
+        if self._focus != (goal, target):
+            self._window.clear()
+            self._focus = goal, target
+        pattern = self._pattern(outcome, arm, failures, progress, pose)
+        route, advice = _ADVICE.get(outcome, ("act", ""))
+        if pattern and outcome == "empty_grasp":
+            route = "compute" if info else "observe"
+            advice = ("The contact changed but still failed. Check target pose and local width."
+                      if changed else "Recheck the target, then change centering, height or jaw axis before retrying.")
+        elif pattern and outcome not in _ADVICE:
+            route, advice = {
+                "static": ("observe", "Reuse existing evidence or change the viewpoint to resolve one missing fact."),
+                "cycle": ("repair", "Break the repeated sequence by changing the failed precondition."),
+                "drift": ("verify", "Motions without verified progress. Check the target relation before continuing."),
+            }[pattern]
+        if target is not None and outcome == "observed":
+            pending = list(self._misses(target, None))
+            if pending:
+                arm = pending[0]["arm"]
+                failures = sum(x["arm"] == arm for x in pending)
+                route = "compute" if info else "observe"
+                advice = "Compare local geometry with the previous failed contact before closing."
+        self._state = dict(goal=goal, instance_id=target, step=step, arm=arm, outcome=outcome,
+                           progress=progress, pattern=pattern, route=route, advice=advice,
+                           failures=failures, retry_changed=changed)
+        for key in ("info", "physical"):
+            self._counts[key + "_progress"] += int(progress[key])
+        if verified:
+            return self.credit_goal(goal)
+        if pattern:
+            self._counts[pattern] += 1
+        return self.context()
