@@ -1,6 +1,6 @@
 <h1 align="center">HexaShell&nbsp;&nbsp;<picture><source media="(prefers-color-scheme: dark)" srcset="assets/hexafuture-logo-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/hexafuture-logo-light.png"><img src="assets/hexafuture-logo-light.png" alt="HexaFuture" height="40" align="absmiddle"></picture></h1>
 
-**RoboDojo 研究分支** · [自适应操作框架与九组对照](docs/adaptive_zh.md) · [PoS、OpenVL 和精简 GAPH 使用说明](docs/research_zh.md) · 全量运行命令为 `bash scripts/run_research.sh general_pickup 1 19 0`。
+**RoboDojo 研究分支** · [自适应操作框架与九组对照](docs/adaptive_zh.md) · [PoS、OpenVL 和精简 GAPH 使用说明](docs/research_zh.md) · 自动协作运行命令为 `HEXASHELL_RESEARCH=adaptive bash scripts/run_research.sh general_pickup 1 19 0`。
 
 <p align="center">
   <strong>A Universal Harness for Robot Coding Agents in Simulation and the Real World</strong><br>

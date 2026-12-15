@@ -44,6 +44,22 @@ def test_real_scene_registered_pixels_and_source_handles(scene_and_table):  # no
     assert memory.query(thing.id)["comparison"]["rgb_distance"] == 0
 
 
+def test_single_candidate_requires_live_version_and_traceable_source():
+    memory = ObjectMemory()
+    source = dict(measurement_id="measure_1", source_image_id="frame_1", selection="automatic")
+    for incomplete in ({}, {"measurement_id": "measure_1"}, source):
+        assert memory.single_candidate(memory.observe(block(), current=True, source=incomplete)) is None
+    source["candidate_number"] = 1
+    row = memory.observe(block(), current=True, source=source)
+    assert memory.single_candidate(row)["provisional"]
+    updated = memory.observe(block(), current=True, source=dict(source, measurement_id="measure_2"))
+    assert memory.single_candidate(row) is None
+    other = memory.observe(block(identity=2), current=True, source=dict(source, measurement_id="measure_3"))
+    assert memory.single_candidate(other) is memory.single_candidate(updated) is None
+    memory.motion(step=1)
+    assert memory.single_candidate(updated) is None
+
+
 def test_observation_after_motion_requires_fresh_matching_sources():
     mem = ObjectMemory()
     first = mem.observe(block(), current=True, source={})

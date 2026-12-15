@@ -19,7 +19,10 @@ bash scripts/run_research.sh general_pickup 1 19 0
 | 运行方式 | 设置 |
 |---|---|
 | 自适应调度与任务几何 | `HEXASHELL_RESEARCH=adaptive` |
-| PoS + OpenVL + 精简 GAPH | `HEXASHELL_RESEARCH=full` |
+| [独立消融](adaptive_zh.md#独立消融) | `adaptive_no_pos`、`adaptive_no_openvl`、`adaptive_no_gaph` |
+| PyRUA 冻结版精简组合，Fast 和 AGP 按需使用 | `HEXASHELL_RESEARCH=minimal` |
+| 保留 HexaShell 全部操作说明，其余沿用精简组合 | `HEXASHELL_RESEARCH=minimal_native` |
+| 三模块加自动抓姿提示和按需维护 | `HEXASHELL_RESEARCH=full` |
 | 任意子集 | 例如 `HEXASHELL_RESEARCH=pos,openvl` 或 `HEXASHELL_RESEARCH=gaph` |
 | 原生智能体 | `HEXASHELL_RESEARCH=off` |
 
@@ -32,6 +35,52 @@ HEXASHELL_SCRIPT="$PWD/bench/research_smoke.py" bash scripts/run_research.sh gen
 最后一条用固定脚本在扩展坞场景中测试感知和运动预检。它不调用模型、不移动手臂。评测器会记录未完成，因为任务要求把扩展坞抬高 10 厘米。请检查 `cells.jsonl` 中的测量、Fast 参数、AGP 投影、预检结果和零步数。该脚本中的查询语句只用于这个开发场景。
 
 原生部署文件默认 `research: "off"`，便于继续使用上游工具。研究启动脚本默认 32 个执行回合、32 次共享 HTTP 请求、480 秒、每次最多 2400 个输出 Token、单次超时 90 秒。全量模式下，维护、重试、压缩和执行共用 HTTP 上限。关闭研究模块时沿用原生回合限制，HTTP 上限不生效。跨配置比较时请核对实际请求数。可通过同名大写环境变量加 `HEXASHELL_` 前缀覆盖设置，例如 `HEXASHELL_RESEARCH_MAX_REQUESTS=48`。
+
+## PyRUA 精简版基线
+
+`minimal` 对应 PyRUA 的 `outputs/reach/minimal-v1/after` 冻结配置。它在 HexaShell 里运行 PoS、OpenVL、原生多视角测量和两个可选的 GAPH 工具。运行不需要安装 PyRUA。原生默认值仍为 `off`，研究脚本仍默认 `full`。以 32 次共享请求、480 秒、Driver v2 运行一个布局可用以下命令。
+
+```bash
+HEXASHELL_RESEARCH=minimal bash scripts/run_research.sh general_pickup 1 19 0
+```
+
+| PyRUA 冻结版 | 迁移后 |
+|---|---|
+| `robo.locate(...)` | `o = robot.measure(text)`，有歧义时查看编号图再用 `robot.locate_candidate(binding_id, n)` |
+| `hexashell_remeasure(instance_id)` | `robot.remeasure(o.id)`，只用当前画面 |
+| `hexashell_reobserve(instance_id)` | `robot.reobserve(o.id)`，**会移动手臂**。仅使用该实例当前测量保存的腕部观察建议，到位后复测，返回含 `move` 和 `measurement` 的字典。无建议或建议过期时拒绝执行 |
+| `hexashell_things()`、`hexashell_to_world(row, col, ...)` | `robot.things`、`robot.to_world(cam, (col, row), ...)`。注意像素顺序 |
+| `robo.fast_grasp(instance_id)` | `robot.fast_grasp(o)` 或 `robot.fast_grasp(o.id)` |
+| `robo.agp(instance_id)` | `robot.agp(o)` 或 `robot.agp(o.id)`。AGP 像素仍为行、列 |
+| `robo.move_to`、`robo.set_gripper` | `robot.goto`、`robot.gripper`。用 `'open'`、`'close'` 表示开闭，不沿用 PyRUA 的数值命令 |
+
+Fast 读取原始测量的中心和闭合方向，默认按中心横坐标选择手臂。预抓点在顶部上方 90 mm，接触高度取顶部下方 20 mm 与支撑面上方 15 mm 中较高者。单视角仍可给出建议，须留意高度估计误差。返回值可以编辑，不代表可达或夹持成功。AGP 可以独立打开。移动、复测失败或同一步替换实例测量后，旧工作区失效。
+
+精简版不注入自动抓姿提示，不运行额外的执行模式检查或自适应路由，不开放 `focus`、`task_geometry` 和 `grip_section`。动作由模型选择并交给原生驱动。仅对 `general_pickup` 精简通用 API 说明，保留原生规则、坐标、恢复说明和完整任务卡。其他任务保留全部原生说明。
+
+`minimal_native` 只取消 `general_pickup` 的说明替换。它和 `minimal` 使用相同的工具、运动接口及审核预算。两组用于核查提示词影响。需要自动关联、腕部复测建议、动作检查和多段路径预检时选择 [adaptive](adaptive_zh.md)。
+
+PoS 使用冻结版的事件调度和完成审核，忽略 `HEXASHELL_POS_ADAPTIVE`。默认维护总预算为整局的 20%，每阶段为整局的 10%，单阶段上限为 120 秒且受请求超时限制。480 秒预算下，两阶段共需 96 秒，普通开局预留 32 秒给最终审核，因此初始状态通常只做本地记录。辅助调用和执行调用共用请求上限。
+
+复测原始三个布局时，分别使用种子和布局组合 `0/8`、`1/19`、`2/25`。批量入口可显式指定 `--profiles off minimal minimal_native full adaptive`。九组默认计划保持不变。
+
+```bash
+for pair in 0-8 1-19 2-25; do
+  .venvs/research/bin/python -m bench.adaptive_suite general_pickup \
+    --seed "${pair%-*}" --layouts "${pair#*-}" --gpu 0 --profiles minimal \
+    --limit 32 --seconds 480 --run
+done
+```
+
+以下可选检查需要原始研究目录。第一条用冻结版的两个工具与当前实现比较默认选臂、指定左右臂和相机几何。第二条核对 PoS 状态和调度。对照结果只适用于所测输入，不能证明两个执行模型会生成相同动作。
+
+```bash
+study=../pos-openvl-perception-transfer-study
+ref="$study/outputs/reach/minimal-v1/after"
+../pos-openvl-reproduction/.venv/bin/python -B bench/check_gaph_parity.py \
+  --minimal --reference "$ref" --panel "$study/outputs/reach/pickup-six-v1"
+../pos-openvl-reproduction/.venv/bin/python -B bench/check_pos_parity.py --reference "$ref"
+```
 
 ## 三个模块如何协作
 
@@ -48,11 +97,12 @@ if o.found:
     if p is not None:
         print(robot.goto(**p["pregrasp"], dry_run=True))
     w = robot.agp(o)
-    section = w.grip_section()
-    if section["status"] == "estimated":
-        print(section["projected_width_m"], section["min_side_margin_m"])
-    else:
-        print(section["reason"])
+    if hasattr(w, "grip_section"):
+        section = w.grip_section()
+        if section["status"] == "estimated":
+            print(section["projected_width_m"], section["min_side_margin_m"])
+        else:
+            print(section["reason"])
     cam = w.cameras[0]
     hits = w.on_plane(cam, w.pixels(cam), o.top)
     print(hits["xyz"][hits["valid"]].shape, w.pairs)
@@ -60,7 +110,7 @@ if o.found:
 
 `dry_run=True` 只检查指定姿态的可达性。原生运动用 `robot.goto`，夹爪参数为 `grip`。AGP 像素为行、列，原生投影接口为 x、y。世界距离使用米，角度使用度。AGP 另提供 `rays`、`project`、`triangulate`、`fit_axis`、`fit_plane`、`extent` 和 `slice_points`。精简版不包含旧版候选库、强制执行、自动补抬或 CIE。
 
-当前测量满足 Fast 计算条件时，提示会直接给出接触处的估计宽度、单侧最小余量和截面中点偏移。截面不可靠时提示原因。它只使用已登记掩码，不增加相机采集或模型请求。
+下列截面功能适用于扩展配置。`full` 下当前测量满足 Fast 计算条件时，提示会直接给出接触处的估计宽度、单侧最小余量和截面中点偏移。截面不可靠时提示原因。它只使用已登记掩码，不增加相机采集或模型请求。
 
 AGP 的 `grip_section(xyz=None, yaw=None)` 沿指定位置的水平闭合方向检查局部截面。默认使用 Fast 的接触点和测量方向。缺少默认值时，可指定世界坐标和角度。它在各相机掩码的共同投影范围内估计宽度。`opening_margin_m` 是夹爪最大开口减去投影宽度，`min_side_margin_m` 是保持输入中心时两边余量中的较小值。`centered_xyz` 给出截面中点。遇到遮挡、断裂或边缘不全时会返回 `unknown` 及原因。估计依赖假设高度和分割质量，不能证明接触或可达。若夹持中，再执行带 `grip="open"` 的 Fast 建议会打开夹爪。
 

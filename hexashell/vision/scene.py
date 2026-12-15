@@ -348,6 +348,7 @@ class _Record:
     yaw: float = 0.0  # direction of its long side (degrees)
     held_by: str | None = None
     set_down: bool = False  # a hand has carried it since it was measured: solid is where it let go
+    view_pose: dict | None = None
 
 
 class Scene:
@@ -444,6 +445,7 @@ class Scene:
 
     def look_command(self, arm: str, point, got) -> str:
         """The call that takes the hand to a pose from :meth:`_look_pose`."""
+        self._suggested_view = dict(arm=arm, xyz=[round(float(v), 3) for v in point], pitch=got[2], yaw=0, roll=0)
         return f"robot.goto('{arm}', ({point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f}), {self._look_angles(got)})"
 
     def close(self) -> None:
@@ -857,6 +859,7 @@ class Scene:
             rec = self._identify(target.view, masks[target.view.cam].pixels, colour)
         thing_id = rec.thing.id if rec is not None else 0
         on, on_z, held_by = self._support(shape, thing_id)
+        self._suggested_view = None
         warnings = []
         hull_notes = [n for n in shape.notes if not n.startswith(("seen by one camera", "seen only from above"))]
         advised = False
@@ -935,7 +938,7 @@ class Scene:
         self.records[thing_id] = _Record(thing=thing, text=text,
                                          solid=solid_points(center, size, shape.yaw, shape.round, bottom, top),
                                          bottom=bottom, height=height, colour=colour, yaw=float(shape.yaw or 0.0),
-                                         held_by=held_by)
+                                         held_by=held_by, view_pose=self._suggested_view)
         # measured in a hand, or about where the hand that carries it has it: it goes on with that hand from
         # here; measured anywhere else, no hand carries it
         for arm, held in self.carried.items():

@@ -42,7 +42,7 @@ def _classify(frame, rc, reason, *, require_mask=True):
     return dict(rc=rc, in_mask=on_target, robot=blocked, valid=reason == "", reason=reason)
 
 
-class GeometryWorkspace:
+class MinimalWorkspace:
     """Copied mask, camera and support data for local NumPy computations.
 
     By default valid means in front of the camera, inside the image and
@@ -124,65 +124,6 @@ class GeometryWorkspace:
     def slice_points(self, points, direction, low, high):
         """Select an inclusive quantile range [low, high] in [0, 1] and retain row indices."""
         return estimates.slice_points(self._samples(points), direction, low, high)
-
-    def grip_section(self, xyz=None, yaw=None):
-        """One horizontal slice of the projected visual hull, at a proposed closing line.
-
-        Defaults to Fast contact XYZ (world metres) and the measured closing yaw
-        (degrees). Positive yaw rotates from world +x towards +y. The observed
-        interval must contain the supplied point, with visible mask boundaries
-        on both sides. The returned width and midpoint depend on the assumed
-        height and segmentation. They do not establish depth, real finger clearance,
-        surface contact, reachability or object identity. This never edits a plan.
-        """
-        self._check_current()
-        xyz = self._section.get("xyz") if xyz is None else xyz
-        yaw = self._section.get("yaw") if yaw is None else yaw
-        gap = self._section.get("open_gap_m")
-        result = dict(status="unknown", grade="CONDITIONAL_MASK_SECTION", reason=None,
-                      camera_count=len(self._frames), open_gap_m=gap, projected_width_m=None,
-                      centered_xyz=None, opening_margin_m=None)
-        if xyz is None or yaw is None:
-            return dict(result, reason="supply_xyz_and_yaw")
-        point = np.asarray(xyz, dtype=float)
-        if point.shape != (3,) or not np.isfinite(point).all() or np.ndim(yaw) or not np.isfinite(float(yaw)):
-            raise ValueError("expected_finite_world_xyz_and_yaw_degrees")
-        if not self._frames or gap is None:
-            return dict(result, reason="missing_masks_or_opening")
-        angle = np.deg2rad(float(yaw))
-        axis = np.array([np.cos(angle), np.sin(angle), 0.])
-        # Probe one opening to each side at <=0.5 mm intervals. This is sampling
-        # spacing, not measurement precision. Never treat a clipped ray as an edge.
-        half = int(np.ceil(gap / .0005))
-        offsets = np.linspace(-gap, gap, 2 * half + 1)
-        points = point + offsets[:, None] * axis
-        reasons = np.stack([project_rows(frame, points)["reason"] for frame in self._frames.values()])
-        inside = (reasons == "").all(axis=0)
-        if not inside[half]:
-            rejected = {cam: reason for cam, reason in zip(self._frames, reasons[:, half]) if reason}
-            return dict(result, reason="center_not_visible_in_all_masks", rejected_views=rejected,
-                        note="Check the selected point and assumed height. A hidden point may need a new view.")
-        indices = np.flatnonzero(inside)
-        lo, hi = int(indices[0]), int(indices[-1])
-        if not lo or hi == len(inside) - 1:
-            return dict(result, reason="section_exceeds_probe")
-        if not inside[lo:hi+1].all():
-            return dict(result, reason="disconnected_or_occluded")
-        edges = reasons[:, [lo-1, hi+1]]
-        if not np.isin(edges, ["", "outside_mask"]).all():
-            rejected = {cam: [r for r in pair if r not in ("", "outside_mask")]
-                        for cam, pair in zip(self._frames, edges) if any(r not in ("", "outside_mask") for r in pair)}
-            return dict(result, reason="edge_clipped_or_occluded", rejected_views=rejected,
-                        note="An image boundary or robot occlusion cannot establish a finger edge.")
-        if lo == hi:
-            return dict(result, reason="insufficient_mask_support")
-        left = (offsets[lo-1] + offsets[lo]) / 2
-        right = (offsets[hi] + offsets[hi+1]) / 2
-        width = float(right - left)
-        midpoint = point + (right + left) / 2 * axis
-        return dict(result, status="estimated", projected_width_m=width, centered_xyz=midpoint.tolist(),
-                    opening_margin_m=gap - width, min_side_margin_m=float(gap / 2 - max(-left, right)),
-                    note="Mask slice only. min_side_margin_m uses the requested center. No grip verification.")
 
     def check_sections(self, hypotheses):
         """Reserved for non-minimal profiles with an explicit grasp query."""
@@ -304,6 +245,69 @@ class GeometryWorkspace:
             error[finite] = np.linalg.norm(result["rc"][finite] - pixels[finite], axis=1)
             result["error_px"] = error
         return result
+
+
+class GeometryWorkspace(MinimalWorkspace):
+    """Extended workspace with local mask sections."""
+
+    def grip_section(self, xyz=None, yaw=None):
+        """One horizontal slice of the projected visual hull, at a proposed closing line.
+
+        Defaults to Fast contact XYZ (world metres) and the measured closing yaw
+        (degrees). Positive yaw rotates from world +x towards +y. The observed
+        interval must contain the supplied point, with visible mask boundaries
+        on both sides. The returned width and midpoint depend on the assumed
+        height and segmentation. They do not establish depth, real finger clearance,
+        surface contact, reachability or object identity. This never edits a plan.
+        """
+        self._check_current()
+        xyz = self._section.get("xyz") if xyz is None else xyz
+        yaw = self._section.get("yaw") if yaw is None else yaw
+        gap = self._section.get("open_gap_m")
+        result = dict(status="unknown", grade="CONDITIONAL_MASK_SECTION", reason=None,
+                      camera_count=len(self._frames), open_gap_m=gap, projected_width_m=None,
+                      centered_xyz=None, opening_margin_m=None)
+        if xyz is None or yaw is None:
+            return dict(result, reason="supply_xyz_and_yaw")
+        point = np.asarray(xyz, dtype=float)
+        if point.shape != (3,) or not np.isfinite(point).all() or np.ndim(yaw) or not np.isfinite(float(yaw)):
+            raise ValueError("expected_finite_world_xyz_and_yaw_degrees")
+        if not self._frames or gap is None:
+            return dict(result, reason="missing_masks_or_opening")
+        angle = np.deg2rad(float(yaw))
+        axis = np.array([np.cos(angle), np.sin(angle), 0.])
+        # Probe one opening to each side at <=0.5 mm intervals. This is sampling
+        # spacing, not measurement precision. Never treat a clipped ray as an edge.
+        half = int(np.ceil(gap / .0005))
+        offsets = np.linspace(-gap, gap, 2 * half + 1)
+        points = point + offsets[:, None] * axis
+        reasons = np.stack([project_rows(frame, points)["reason"] for frame in self._frames.values()])
+        inside = (reasons == "").all(axis=0)
+        if not inside[half]:
+            rejected = {cam: reason for cam, reason in zip(self._frames, reasons[:, half]) if reason}
+            return dict(result, reason="center_not_visible_in_all_masks", rejected_views=rejected,
+                        note="Check the selected point and assumed height. A hidden point may need a new view.")
+        indices = np.flatnonzero(inside)
+        lo, hi = int(indices[0]), int(indices[-1])
+        if not lo or hi == len(inside) - 1:
+            return dict(result, reason="section_exceeds_probe")
+        if not inside[lo:hi+1].all():
+            return dict(result, reason="disconnected_or_occluded")
+        edges = reasons[:, [lo-1, hi+1]]
+        if not np.isin(edges, ["", "outside_mask"]).all():
+            rejected = {cam: [r for r in pair if r not in ("", "outside_mask")]
+                        for cam, pair in zip(self._frames, edges) if any(r not in ("", "outside_mask") for r in pair)}
+            return dict(result, reason="edge_clipped_or_occluded", rejected_views=rejected,
+                        note="An image boundary or robot occlusion cannot establish a finger edge.")
+        if lo == hi:
+            return dict(result, reason="insufficient_mask_support")
+        left = (offsets[lo-1] + offsets[lo]) / 2
+        right = (offsets[hi] + offsets[hi+1]) / 2
+        width = float(right - left)
+        midpoint = point + (right + left) / 2 * axis
+        return dict(result, status="estimated", projected_width_m=width, centered_xyz=midpoint.tolist(),
+                    opening_margin_m=gap - width, min_side_margin_m=float(gap / 2 - max(-left, right)),
+                    note="Mask slice only. min_side_margin_m uses the requested center. No grip verification.")
 
 
 def project_rows(frame, xyz):

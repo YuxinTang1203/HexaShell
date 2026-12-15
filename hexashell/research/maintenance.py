@@ -7,12 +7,72 @@ the executor's tools. Only validated belief updates enter the next decision.
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import math
 import re
 import time
 
 from ..runtime.llm import GatewayError
+
+_EFFECT_REVIEWS = frozenset({"placement_check", "lift_mismatch", "effect_mismatch", "dropped", "empty_grasp",
+                             "blocked", "blocked_descent", "missing_descent"})
+
+
+def _review_evidence(pos, intervention, reason):
+    """Only count observations not already reviewed in this motion epoch."""
+    attempt = intervention.get("attempt") or {}
+    progress = attempt.get("progress", {})
+    keys = set()
+    if reason in _EFFECT_REVIEWS and reason != "placement_check":
+        # An executed failure can merit immediate attention even without an image.
+        keys.add(("effect", reason, attempt.get("arm"), attempt.get("step")))
+    for ref in pos.pending:
+        source = pos.evidence[ref]
+        if (source["type"] == "image" and source["sequence"] > 0 and source.get("current_eligible")
+                and source["motion_epoch"] == pos.motion_epoch and ref in pos.image_bytes):
+            keys.add(("image", source["label"], source["sha256"]))
+    measurement = pos.latest_measurement or {}
+    if (measurement.get("current_eligible") and measurement.get("motion_epoch") == pos.motion_epoch
+            and measurement.get("evidence_id") in pos.pending and measurement.get("center_xyz") is not None):
+        keys.add(("measurement", measurement.get("id"), tuple(measurement["center_xyz"]),
+                  measurement.get("top"), measurement.get("grip_yaw")))
+    if reason == "placement_check":
+        # Only post-motion camera evidence can inform a placement review.
+        return {key for key in keys if key[0] == "image"}
+    # Allow one diagnosis of a measured target's stalled local geometry.
+    # Unrelated old measurements do not make repeated code/preview errors informative.
+    if (reason not in _EFFECT_REVIEWS and reason != "relative_operation" and not progress.get("info")
+            and (reason in ("tool_error", "unreachable_or_path") or not intervention.get("geometry"))):
+        return set()
+    return keys
+
+
+def _stale_claims(data, pos, shown):
+    """Downgrade a purely old physical reference. Keep IDs and values for independent audit."""
+    world = data.get("world") if isinstance(data, dict) else None
+    if not isinstance(world, dict):
+        return data, []
+    changed = []
+    for kind in ("states", "relations"):
+        rows = world.get(kind)
+        if not isinstance(rows, list):
+            continue
+        for i, row in enumerate(rows):
+            if not isinstance(row, dict) or row.get("status") != "current":
+                continue
+            refs = row.get("evidence")
+            if not isinstance(refs, list) or not refs or not all(isinstance(r, str) and r in pos.evidence for r in refs):
+                continue
+            if not all(pos.evidence[r]["motion_epoch"] < pos.motion_epoch and pos.evidence[r]["current_eligible"]
+                       and (pos.evidence[r]["type"] != "image" or r in shown or pos.evidence[r].get("inspected"))
+                       for r in refs):
+                continue
+            if not changed:
+                data = copy.deepcopy(data)
+            data["world"][kind][i]["status"] = "uncertain"
+            changed.append(row.get("id"))
+    return data, changed
 
 
 def state_report(reply):
@@ -126,16 +186,20 @@ def messages_for(prompt, payload, images):
 
 
 class Maintenance:
-    def __init__(self, episode, pos):
+    def __init__(self, episode, pos, *, minimal=False):
         self.ep = episode
         self.pos = pos
         self.log = episode.rec.event
         s = episode.s
         self.limit = getattr(s, "paired_request_limit", 0) or s.research_max_requests
-        self.adaptive = bool(pos and getattr(s, "pos_adaptive", False))
+        self.minimal = minimal
+        self.adaptive = bool(pos and not minimal and getattr(s, "pos_adaptive", False))
         self.proactive_attempts = 0
         self.proactive_limit = None
         self.proactive = False
+        self.round_cap = None
+        self.review_epoch = None
+        self.reviewed_inputs = set()
         self.follow = 0
         self.last_review_turn = 0
         self.review_input = {}
@@ -158,7 +222,8 @@ class Maintenance:
                                        max(0, int(self.limit * s.pos_budget_fraction) - 2))
         self.budget = 0.0 if s.script else s.budget_s * s.pos_budget_fraction
         # Permit an initial pair and a reserved final review even on short episodes.
-        self.stage = min(s.request_timeout_s, s.pos_stage_s or min(120.0, self.budget / 6))
+        default_stage = s.budget_s * .1 if minimal else self.budget / 6
+        self.stage = min(s.request_timeout_s, s.pos_stage_s or min(120.0, default_stage))
         self.stage_limit = s.pos_stage_s or s.request_timeout_s
         if pos and self.budget and (self.stage <= 0 or self.stage * 2 > self.budget):
             raise ValueError("PoS needs room for both a belief and a Sentinel call")
@@ -176,6 +241,8 @@ class Maintenance:
 
     def _room(self, count):
         """Reserve follow-up calls even when the gateway retries a failed request."""
+        if self.proactive and self.round_cap is not None and self.proactive_attempts + count > self.round_cap:
+            return False
         if self.proactive and self.proactive_limit is not None:
             return self.proactive_attempts + count <= self.proactive_limit
         return True
@@ -230,38 +297,87 @@ class Maintenance:
             remaining=remaining,
             total=ep.s.budget_s,
             auxiliary=self.budget,
-            round_limit=3 * self.stage,
+            round_limit=(2 if self.minimal else 3) * self.stage,
             minimum=2 * self.stage,
         )
         routine = self.adaptive and not final
         reason = self._trigger(signal) if routine else plan["trigger"]
+        inputs, gate = set(), None
+        ordinary = False
         if routine and intervention:
             decision = intervention["next"]
-            # Keep one checkpoint for long runs. Ordinary first measurements
-            # and isolated failures can be handled locally without a model.
+            # Use observed interaction and uncertainty, never task text
+            # or elapsed turns alone, to spend a shared request on review.
             if decision["request_review"] and self.pos.pending:
                 reason = decision["reason"]
-            elif reason not in ("long_interval", "observation_stall"):
+            elif (not self.rounds and self.pos.pending and not self.pos.revision
+                  and intervention.get("focus", {}).get("reference") and intervention.get("geometry")):
+                reason = "relative_operation"
+            else:
                 reason = None
+            if reason:
+                if self.review_epoch != self.pos.motion_epoch:
+                    self.review_epoch = self.pos.motion_epoch
+                    self.reviewed_inputs.clear()
+                inputs = _review_evidence(self.pos, intervention, reason)
+                if not inputs - self.reviewed_inputs:
+                    gate = "already_reviewed" if inputs else "no_new_evidence"
+                ordinary = reason not in _EFFECT_REVIEWS
         # The next execution request and a possible final chain stay available.
         planner = 0 if final else (3 if routine else 1)
         reserve_time = 2 * self.stage if routine else 0
         allowance = min(plan["allowance_s"], self.budget - self.spent - reserve_time,
                         remaining - planner * self.stage)
         room = not routine or self._review_room(reason)
-        due = (plan["due"] and (not routine or reason is not None) and room
+        if ordinary:
+            # Protect a second pair for a physical incident, in addition to the
+            # final pair. A routine diagnostic cannot consume either on retries.
+            planner += 2
+            room = room and (self.proactive_limit is None or self.proactive_limit - self.proactive_attempts >= 4)
+            allowance = min(allowance, 2 * self.stage, self.budget - self.spent - 4 * self.stage,
+                            remaining - planner * self.stage)
+        due = (plan["due"] and (not routine or reason is not None) and room and not gate
                and allowance >= (2 if final else 2 * self.stage) and self.available(2 + planner))
         self.log(dict(kind="pos_schedule", final=final, admitted=due, event=reason,
-                      request_room=room, effective_allowance_s=max(0, allowance), **plan))
+                      request_room=room, evidence_gate=gate, effective_allowance_s=max(0, allowance), **plan))
         if not due:
             return False
         self.until = start + allowance
         self.planner = planner
         self.proactive = routine
+        if routine and intervention:
+            self.reviewed_inputs.update(inputs)
+            if ordinary:
+                self.round_cap = self.proactive_attempts + 2
         self.last_review_turn = ep.turns
         if routine:
             if intervention:
                 self.review_input["attempt_feedback"] = intervention["attempt"]
+                self.review_input["operation_context"] = {
+                    key: intervention[key] for key in ("focus", "operation", "arm_operations", "candidate", "partial_opening", "geometry_skip", "next",
+                                                        "arrival", "visual_follow", "effects", "unverified_reports", "choices",
+                                                        "execution_checks", "placement_check")
+                    if intervention.get(key)
+                }
+                # Give reviewers the execution receipt, never a proposed action as evidence.
+                context = self.review_input["operation_context"]
+                def receipt(row):
+                    copy = {k: v for k, v in row.items() if k != "waypoint"}
+                    if (recovery := row.get("recovery")) and "refusal" in recovery:
+                        copy["recovery"] = dict(recovery, refusal={
+                            k: v for k, v in recovery["refusal"].items() if k not in ("alternative_preview", "alternatives")
+                        })
+                    return copy
+
+                if "operation" in context:
+                    context["operation"] = receipt(context["operation"])
+                if "arm_operations" in context:
+                    context["arm_operations"] = {a: receipt(row) for a, row in context["arm_operations"].items()}
+                geometry = intervention.get("geometry")
+                if geometry:
+                    self.review_input["operation_context"]["geometry"] = {
+                        key: value for key, value in geometry.items() if key not in ("best", "placement_center_xyz")
+                    }
             if signal:
                 self.review_input["execution_feedback"] = signal
             if checks:
@@ -276,11 +392,14 @@ class Maintenance:
             return True
         finally:
             self.proactive = False
+            self.round_cap = None
             self.review_input.clear()
             self.spent += time.monotonic() - start
             self.log(dict(kind="pos_budget", spent_s=self.spent, calls=self.calls, allowance_s=allowance))
 
     def _timeout(self, role, remaining):
+        if self.minimal:
+            return min(self.stage, remaining if role == "pos_sentinel" else remaining / 2)
         # A full belief or repair is usually longer than a review. In auto
         # mode share the admitted round, preserving at least 1/3 for review.
         # The explicit stage cap and the original total allowance still apply.
@@ -333,6 +452,9 @@ class Maintenance:
                 prompt += (" Grasp suggestions and execution patterns are advisory, never physical evidence. "
                            "Choose the next step for the active gap. Preserve uncertainty about target identity "
                            "or support when only an estimate is available. Use only available robot methods.")
+                if "operation_context" in payload:
+                    prompt += (" A provisional candidate is not a chosen target. A partial opening is not a grasp. "
+                               "Focus on the blocking fact, not the motion history.")
         messages = messages_for(prompt, payload, images)
         self.follow = follow
         self.reserve = follow + self.planner
@@ -365,6 +487,10 @@ class Maintenance:
                 report=data,
             )
         )
+        if role in ("pos_belief", "pos_repair") and "operation_context" in self.review_input:
+            data, changed = _stale_claims(data, self.pos, payload["evidence_delivery"]["attached_image_ids"])
+            if changed:
+                self.log(dict(kind="pos_stale_claims", uncertain=changed, role=role))
         return data if data is not None else {"invalid_state_report": "malformed state submission"}
 
     def report(self):

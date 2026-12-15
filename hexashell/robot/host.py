@@ -34,6 +34,14 @@ MOTIONS = ("goto", "gripper", "both", "home", "wait")
 BOTH_ARGS = {"xyz", "by", "pitch", "yaw", "roll", "grip", "path", "contact", "gentle"}
 
 
+class MotionFailed(CallFailed):
+    """Keep the refused or halted result on the host without changing the worker error."""
+
+    def __init__(self, kind: str, result: R.Move | R.Grip | R.Both, message: str = ""):
+        super().__init__(kind, f"{result}\n{message}" if message else str(result))
+        self.result = result
+
+
 def describe_verdict(verdict: dict | None) -> str:
     v = verdict or {}
     if v.get("abandoned"):
@@ -165,15 +173,15 @@ class RobotHost:
         if not move.moved and not move.dry_run:
             # refused: the cell stops here (unless it catches NotExecuted), so that its next motions
             # do not run from the wrong place
-            raise CallFailed("NotExecuted", str(move))
+            raise MotionFailed("NotExecuted", move)
         # the same when the move ran but something stopped it, or what it held slipped out (R1: cells
         # went on to open, place or press from there)
         if move.halt == "Dropped":
             rest = ("the rest of the motion and the cell were skipped - look where it went" if move.skipped else
                     "the rest of the cell was skipped so you can look")
-            raise CallFailed("Dropped", f"{move}\n{rest}")
+            raise MotionFailed("Dropped", move, rest)
         if move.halt == "Blocked":
-            raise CallFailed("Blocked", f"{move}\nthe move ran; the rest of the cell was skipped so you can look")
+            raise MotionFailed("Blocked", move, "the move ran; the rest of the cell was skipped so you can look")
         return move
 
     def _gripper(self, arm, opening):
@@ -181,7 +189,7 @@ class RobotHost:
         # an open that left the fingers on what they held (the lift that follows would take it along), or a
         # close on the open fingertips' rest
         if grip.halt == "Blocked":
-            raise CallFailed("Blocked", f"{grip}\nthe rest of the cell was skipped so you can look")
+            raise MotionFailed("Blocked", grip, "the rest of the cell was skipped so you can look")
         return grip
 
     def _both(self, left=None, right=None, *, together=False):
@@ -213,9 +221,9 @@ class RobotHost:
                         steps_left=self.snap.steps_left)
         halts = [m.halt for m in done.values() if m.halt]
         if "Dropped" in halts:
-            raise CallFailed("Dropped", f"{result}\nboth arms stopped; the rest of the cell was skipped - look where it went")
+            raise MotionFailed("Dropped", result, "both arms stopped; the rest of the cell was skipped - look where it went")
         if halts:
-            raise CallFailed("Blocked", f"{result}\nboth arms stopped; the rest of the cell was skipped so you can look")
+            raise MotionFailed("Blocked", result, "both arms stopped; the rest of the cell was skipped so you can look")
         return result
 
     def _home(self, arm="both"):

@@ -844,6 +844,13 @@ not execute retries. Belief maintenance shares your time and request budget.
                 if self.evidence[ref]["motion_epoch"] == self.motion_epoch
                 and self.evidence[ref]["current_eligible"]
             ]
+        elif getattr(self, "effect_review", False) and len(images) > self.options["max_images"]:
+            # A subsequent crop must not crowd out a current raw camera view.
+            # Retain capture order after choosing the most recent eligible frames first.
+            preferred = [ref for ref, _ in images if self.evidence[ref]["motion_epoch"] == self.motion_epoch
+                         and self.evidence[ref]["current_eligible"]]
+            keep = set(([ref for ref, _ in images if ref not in preferred] + preferred)[-self.options["max_images"]:])
+            images = [(ref, data) for ref, data in images if ref in keep]
         images = images[-self.options["max_images"] :]
         shown_ids = {ref for ref, _ in images}
         payload = {

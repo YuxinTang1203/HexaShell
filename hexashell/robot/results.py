@@ -49,6 +49,9 @@ class Move:
     notes: list[str] = field(default_factory=list)
     alternatives: list[str] = field(default_factory=list)
     steps_left: int | None = None
+    release_report: bool = False
+    # One IK endpoint for goto(**alternative_preview). The path still needs that dry run.
+    alternative_preview: dict | None = field(default=None, compare=False, repr=False)
 
     @property
     def ok(self) -> bool:
@@ -245,6 +248,9 @@ class Thing:
     notes: list[str] = field(default_factory=list)
     step: int | None = None  # episode step of the pictures it was measured in
     frame_ids: dict[str, str] = field(default_factory=dict)  # camera -> Mask.frame_id of its outlines
+
+    # Optional read-only research snapshot. Invalid after movement or a new measurement.
+    guidance: dict | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self):
         if not isinstance(self.masks, Views):

@@ -71,6 +71,7 @@ class AttemptTracker:
         self._state = {}
         self._counts = Counter(cells=0, info_progress=0, physical_progress=0, goal_progress=0)
         self._focus = self._focus_goal = None
+        self._probes = deque(maxlen=6)
         self._credited = set()
 
     def context(self):
@@ -88,6 +89,7 @@ class AttemptTracker:
         self._recent = deque((x for x in self._recent if x["goal"] != goal), maxlen=self._recent.maxlen)
         if self._state["goal"] == goal:
             self._window.clear()
+            self._probes.clear()
             self._state["progress"]["goal"] = True
             self._state.update(pattern=None, failures=0, route="act", retry_changed=None,
                                advice="Review the remaining obligations before selecting the next action.")
@@ -136,7 +138,8 @@ class AttemptTracker:
             if part is None:
                 continue
             failure = _failure(error, part)
-            if ran and (name in ("goto", "home") or name == "both" and side not in grips):
+            moving_side = name == "both" and (side not in grips or part.get("release_report"))
+            if ran and (name in ("goto", "home") or moving_side):
                 angles = part.get("angles") or ()
                 pose = _pose(part.get("at"), angles[1] if len(angles) == 3 else None)
                 if side in _ARMS:
@@ -187,7 +190,7 @@ class AttemptTracker:
             self._counts["changed_retries" if changed else "unchanged_retries"] += 1
         return (len(previous) + 1 if outcome in _FAILURES else 0), changed
 
-    def _pattern(self, outcome, arm, failures, progress, pose):
+    def _pattern(self, outcome, arm, failures, progress, pose, views):
         """Use short windows of observable events, not tentative belief labels."""
         if progress["goal"] or outcome in ("held_unverified", "released_unverified"):
             self._window.clear()
@@ -196,10 +199,10 @@ class AttemptTracker:
             self._window.clear()
         if failures >= 2:
             return "cycle" if outcome == "empty_grasp" else "static"
-        if progress["info"]:
+        if progress["info"] and not (outcome == "observed" and views):
             return None
         xyz = tuple(round(v, 3) for v in pose["xyz"]) if pose else None
-        self._window.append((outcome, arm, xyz))
+        self._window.append((outcome, arm, xyz, views if outcome == "observed" else ()))
         window = list(self._window)
         for n in (2, 3):
             if len(window) >= 2 * n and window[-2 * n:-n] == window[-n:] and len(set(window[-n:])) > 1:
@@ -244,8 +247,23 @@ class AttemptTracker:
                         goal=verified)
         if self._focus != (goal, target):
             self._window.clear()
+            self._probes.clear()
             self._focus = goal, target
-        pattern = self._pattern(outcome, arm, failures, progress, pose)
+        probing = (outcome == "observed" and evidence.get("info") is False and not verified
+                   and not any(record.get("stateful") for record in records))
+        if probing:
+            self._probes.append(any(
+                record["name"] == "goto" and (record.get("kwargs") or {}).get("dry_run")
+                and not record.get("error") and (record.get("summary") or {}).get("reached") is True
+                for record in records
+            ))
+        else:
+            self._probes.clear()
+        pattern = self._pattern(outcome, arm, failures, progress, pose, evidence.get("views", ()))
+        if len(self._probes) >= 3 and all(list(self._probes)[-3:]):
+            pattern = "preview_loop"
+        elif len(self._probes) == self._probes.maxlen:
+            pattern = "exploration_stall"
         route, advice = _ADVICE.get(outcome, ("act", ""))
         if pattern and outcome == "empty_grasp":
             route = "compute" if info else "observe"
@@ -256,14 +274,21 @@ class AttemptTracker:
                 "static": ("observe", "Reuse existing evidence or change the viewpoint to resolve one missing fact."),
                 "cycle": ("repair", "Break the repeated sequence by changing the failed precondition."),
                 "drift": ("verify", "Motions without verified progress. Check the target relation before continuing."),
+                "preview_loop": ("repair", "Three cells found reachable previews without new evidence or motion. "
+                                 "Check clearance and select a feasible next step or identify the missing fact. "
+                                 "Reachability alone does not establish contact."),
+                "exploration_stall": ("repair", "Six probes without new registered evidence or motion. "
+                                      "Name the blocking fact. Change the approach or report stuck; "
+                                      "do not repeat the same previews."),
             }[pattern]
         if target is not None and outcome == "observed":
             pending = list(self._misses(target, None))
             if pending:
                 arm = pending[0]["arm"]
                 failures = sum(x["arm"] == arm for x in pending)
-                route = "compute" if info else "observe"
-                advice = "Compare local geometry with the previous failed contact before closing."
+                if pattern not in ("exploration_stall", "preview_loop"):
+                    route = "compute" if info else "observe"
+                    advice = "Compare local geometry with the previous failed contact before closing."
         self._state = dict(goal=goal, instance_id=target, step=step, arm=arm, outcome=outcome,
                            progress=progress, pattern=pattern, route=route, advice=advice,
                            failures=failures, retry_changed=changed)

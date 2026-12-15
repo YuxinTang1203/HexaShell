@@ -13,7 +13,8 @@ if objects:
         w = robot.agp(obj)
         cam = w.cameras[0]
         print(cam, w.pairs, w.on_plane(cam, w.pixels(cam), obj.top)["valid"].sum())
-        print("Conditional mask section", w.grip_section())
+        if hasattr(w, "grip_section"):
+            print("Conditional mask section", w.grip_section())
         if plan:
             print(robot.goto(**plan["pregrasp"], dry_run=True))
         refreshed = robot.measure(obj.id)  # exercise the single-instance compatibility path
@@ -21,9 +22,12 @@ if objects:
         if refreshed.found:
             assert refreshed.id == obj.id
             try:
-                w.grip_section()
+                w.mask(cam)
             except ValueError as exc:
                 print("Retired geometry", exc)
             else:
                 raise AssertionError("Old workspace still usable after remeasurement")
-            print("New section", robot.agp(refreshed).grip_section())
+            current = robot.agp(refreshed)
+            print("New cameras", current.cameras)
+            if hasattr(current, "grip_section"):
+                print("New section", current.grip_section())

@@ -658,6 +658,21 @@ observation. A newer result supersedes any previous next-step advice.
                 if len(row) > 1:
                     packets.append(row)
             handoff["openvl_pos_handoff"] = {"recent_packets": packets}
+        if self.effect_review:
+            # The adaptive route already states the next action. Keep source IDs,
+            # actual outcomes and uncertainty here, without replaying old commands.
+            handoff.pop("recovery_guidance", None)
+            motion = handoff.get("latest_motion")
+            if motion:
+                motion["action_outcomes"] = [
+                    dict(call=a["call"], tool=a["tool"], error=(a.get("error") or "")[:160],
+                         feedback={k: v for k, v in a["feedback"].items()
+                                   if k in ("arm", "reached", "blocked", "dropped", "holding", "opening",
+                                            "goal", "width_m", "steps_used", "release_report", "associations")})
+                    for a in motion["action_outcomes"][-4:]
+                ]
+            if "latest_measurement" in handoff:
+                handoff["latest_measurement"].pop("notes", None)
         return "COMPOSITE_HANDOFF\n" + json.dumps(
             handoff, ensure_ascii=False, default=str, separators=(",", ":")
         )

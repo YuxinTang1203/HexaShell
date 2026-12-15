@@ -27,16 +27,22 @@ def _period(history, *, minimum_repeats):
 
 
 def grip_reports(record):
-    """Yield (arm, closing, holding) only for executed native Grip results."""
+    """Yield executed grip results and driver-reported openings during motion."""
     if not record.stateful or record.error or record.kwargs.get("dry_run"):
         return
     if record.tool == "both":
         parts = [(arm, record.summary.get(arm) or {}) for arm in ("left", "right")]
-    elif record.tool == "gripper":
+    elif record.tool in ("gripper", "goto"):
         parts = [(record.kwargs.get("arm"), record.summary)]
     else:
         return
     for arm, part in parts:
+        if part.get("release_report") is True and record.tool in ("goto", "both"):
+            if not (part.get("dry_run") or part.get("blocked") or part.get("dropped") or part.get("refused")):
+                yield part.get("arm", arm), False, False
+            continue
+        if record.tool == "goto":
+            continue
         if part.get("refused") or "holding" not in part:
             continue
         # Grip.goal is normalized by the driver. Older traces only contain the input.

@@ -11,6 +11,60 @@ import weakref
 
 from ...robot.results import Thing
 
+MINIMAL_GUIDE = """
+Use robot.measure(text) or robot.locate_candidate(binding_id, number) on the chosen
+OpenVL outline. A single view gives uncertain height. If the measurement suggests a
+wrist pose, robot.reobserve(o.id) optionally MOVES there and remeasures the same
+instance on arrival. It returns a dict with move and measurement. Without motion,
+robot.remeasure(o.id) refreshes from the current images. robot.things may contain
+older observations. robot.to_world(cam, (x,y), z=...) uses an assumed height.
+
+Optional GAPH tools use the latest HexaShell measurement. Neither moves the robot.
+Fast: p=robot.fast_grasp(o) gives one editable top grip or None. Inspect it.
+If appropriate, use robot.goto(**p['pregrasp']) and, after checking the move,
+robot.goto(**p['contact']). Close and lift with the normal driver.
+The suggestion is approximate. You can change it or choose your own pose.
+AGP: w=robot.agp(o) opens calibrated geometry for your own Python reasoning, even
+without Fast. Inspect w.cameras, w.mask(cam), w.pixels(cam) (row,col), w.pairs.
+Use w.on_plane(cam,rc,z) at an assumed height or w.triangulate(pair_id,rc_a,rc_b)
+with corresponding pixels. Both return arrays ['xyz'] and ['valid']. Use valid
+points to refine grip location or angle. After motion, remeasure if needed and
+check identity before using new geometry. Both helpers also accept o.id.
+"""
+
+PICKUP_GUIDE = """
+# 3. Pickup controls
+
+Use robot.look('head'), robot.look('left_wrist') or robot.look('right_wrist').
+o=robot.measure(text, cams='auto') returns a Thing. Inspect o.found, o.id,
+o.center_xyz, o.top, o.size, o.grip_yaw, o.views and o.warning. Check arm state
+with robot.state().left or .right, including .at, .angles and .gripper.
+robot.goto(arm, xyz, pitch=..., yaw=..., roll=..., path='auto') keeps the grip
+unless grip is given. grip='open' opens at the START. path='line' is straight,
+'swing' is a joint swing. Use dry_run=True to preview from the actual pose.
+Use by=(dx,dy,dz) for relative motion. Check Move.ok, .reached, .blocked, .at,
+.angles and .notes. A refused pose needs a different pose, approach or arm.
+robot.gripper(arm, 'open') opens. A numeric opening ranges from 0 closed to 1 open.
+Use help(robot) for the other native calls.
+
+Check the mask against the task after wrist views or large position changes.
+A coarse extent can exceed the width at a local grip. Check the actual arrival,
+wrist orientation, blocked flag and notes before continuing. Close with
+robot.gripper(arm, 'close') and check holding and width_m. Keep the grip while
+lifting. Verify the requested object displacement from contact, allowing for
+tracking error and slip. If vertical reach runs out, consider moving inward as
+you lift. Preserve the requested hold. Do not release or home unless required.
+"""
+
+
+def pickup_prompt(prompt):
+    """Keep the native rules, coordinate system and recovery guide around the short API reference."""
+    intro, api, rest = prompt.partition("# 3. The `robot` API\n")
+    _, recovery, tail = rest.partition("# 6. Checking and recovering\n")
+    if not api or not recovery:
+        return prompt
+    return intro + PICKUP_GUIDE.strip() + "\n\n" + recovery + tail
+
 GUIDE = """
 For a pickup, consider Fast before hand-writing a grip. Both helpers accept a current
 measured Thing o or its ID. For remeasurement use robot.measure(o) with the Thing.
@@ -35,8 +89,14 @@ or w.slice_points. Motion or new measurements invalidate w. A plan is a static c
 """
 
 TASK_GUIDE = """
-For ambiguous or failed grasps, print(robot.task_geometry(o, arm='left')). It ranks vertical
-candidates by mask margins, prior failures and two-leg IK. Preview again from the actual pose.
+For a pickup use robot.task_geometry(o, lift_m=desired_rise). Omit arm to allow either empty arm.
+Without lift_m the 0.10 m clearance probe is not a task requirement. Candidates test straight
+pregrasp, contact, trial_lift (up to 30 mm) and lift paths. Check actual arrival and blockage
+before closing. Only lift if holding. Preview each leg from its actual start. Lift waypoints
+keep the grip and specify absolute heights. trial_only means the final vertical lift failed.
+Optional tilt_preview changes orientation. Check grip, object tilt tolerance and obstacles.
+After a trial, recheck from the actual pose. Do not replay the predicted tilt blindly.
+These checks cannot verify contact, obstacle clearance or actual object displacement.
 For two freshly measured objects use robot.task_geometry(o,'stack',reference=base) for
 offset, overlap and support estimates, or 'compare_size' with metric='height', 'length',
 'width' or 'volume'. A box fit is not proof of contact, stability, identity or task success.
@@ -47,25 +107,39 @@ If status is needs_observation, obtain a clearer view before relying on the esti
 class Gaph:
     """One per episode. Only server-side Scene records can supply geometry."""
 
-    def __init__(self, host, log):
+    def __init__(self, host, log, *, minimal=False, adaptive=False):
         self.host = host
         self.log = log
+        self.minimal = minimal
+        self.adaptive = adaptive
         self._versions = {}
         self._failed = {}
         self.failure_history = None
-        self.log(dict(kind="gaph_initialized", options=dict(profile="minimal", motion="hexashell")))
+        self.log(dict(kind="gaph_initialized", options=dict(
+            profile="minimal" if minimal else "extended", motion="hexashell")))
 
     def dispatch(self, name, args, kwargs):
         from ...kernel.host import CallFailed
 
         method = {"gaph_fast": self._fast, "gaph_agp": self._agp, "gaph_check": self._check,
                   "gaph_query": self._query}.get(name)
-        if method is None:
+        if (self.minimal or self.adaptive) and name == "gaph_view_pose":
+            method = self._view_pose
+        if method is None or (self.minimal and name == "gaph_query"):
             raise CallFailed("RobotError", f"Unknown GAPH operation {name!r}")
         try:
             return method(*args, **kwargs)
         except (ValueError, TypeError) as exc:
             raise CallFailed("TypeError" if isinstance(exc, TypeError) else "ValueError", str(exc)) from None
+
+    def _view_pose(self, identity):
+        thing = self._current(identity)
+        pose = self.host.scene.records[thing.id].view_pose
+        if not pose:
+            raise ValueError("No current wrist-view suggestion for this measurement")
+        if not self.minimal and self.host.driver.holding(pose["arm"]) is not False:
+            raise ValueError("Wrist view requires an empty arm. Check the grip first.")
+        return dict(pose, xyz=list(pose["xyz"]))
 
     def _query(self, identity, **kwargs):
         from .query import task_geometry
@@ -118,6 +192,8 @@ class Gaph:
                 or not all(map(math.isfinite, (*center, top, yaw, support)))):
             return None
         support = max(rig.table_z, support)
+        if self.minimal:
+            return center[0], center[1], top + .090, max(top - .020, support + .015), yaw
         if top <= support:
             return None
         floor = max(support + .015, lowest_z(rotation_of(90., yaw, 0.), rig))
@@ -205,6 +281,8 @@ class Gaph:
                                          mask=registered.pixels.copy(), robot=view.blind.copy())
         if not frames:
             raise ValueError("No registered mask in this view")
+        if self.minimal:
+            return dict(frames=frames, center=thing.center_xyz, snapshot_id=(thing.id, thing.step))
         section = dict(open_gap_m=self.host.rig.gripper.open_gap_m,
                        xyz=(geometry[0], geometry[1], geometry[3]) if geometry else None,
                        yaw=thing.grip_yaw)
@@ -213,7 +291,7 @@ class Gaph:
 
     def _agp(self, identity):
         thing = self._current(identity)
-        data = self._workspace(thing, self._geometry(thing))
+        data = self._workspace(thing, None if self.minimal else self._geometry(thing))
         # Two AGP handles opened on the same measurement may coexist. A new
         # Thing at the same step must invalidate both, even with identical pixels.
         previous, version = self._versions.get(thing.id, (None, 0))

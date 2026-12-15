@@ -3,7 +3,7 @@
 import json
 
 import fakes
-from test_research_episode import run, synthetic_hold, submit  # noqa: F401
+from test_research_episode import call, run, synthetic_hold, submit  # noqa: F401
 from test_research_pos import candidate, audit
 from test_vision import scene_and_table  # noqa: F401
 
@@ -83,11 +83,104 @@ def test_read_only_recovery_after_miss(run):
         [fakes.finish_call()],
     ], profile="adaptive", pos_budget_fraction=0)
     routes = [e for e in events if e["kind"] == "adaptive_route"]
+    assert routes[1]["geometry"]["operation"] == "grasp"
     assert routes[2]["next"]["mode"] == "observe"
+    assert "geometry" not in routes[2]
     assert routes[3]["geometry"]["operation"] == "grasp"
     assert routes[3]["attempt"]["failures"] == 1
-    assert result["research"]["adaptive"]["events"]["automatic_queries"] == 1
+    queries = [event for event in events if event["kind"] == "adaptive_geometry"]
+    assert len(queries) == result["research"]["adaptive"]["events"]["automatic_queries"] == 3
+    # The initial measure is evaluated immediately, then focus changes the arm constraint.
+    assert [q["provisional"] for q in queries] == [True, False, False]
+    assert queries[0]["measurement_id"] == queries[1]["measurement_id"] != queries[2]["measurement_id"]
     assert not any(e["kind"] == "goto" for e in events)
+
+
+def test_measurement_alone_drives_geometry_and_motion_invalidates_it(run):
+    result, asked, events, _ = run([
+        [fakes.python_call("o=robot.measure('red block')")],
+        [fakes.python_call("robot.state()")],
+        [fakes.python_call("robot.wait(1)")],
+        [fakes.python_call("o=robot.remeasure(o.id)")],
+        [fakes.finish_call()],
+    ], profile="adaptive", paired_request_limit=12)
+    routes = [event for event in events if event["kind"] == "adaptive_route"]
+    queries = [event for event in events if event["kind"] == "adaptive_geometry"]
+    assert len(queries) == 2 and len(asked) == 5 and result["step"] == 1
+    assert result["research"]["gaph"].get("task_queries", 0) == 0
+    assert not result["research"]["maintenance_calls"]
+    for query, context in zip(queries, (routes[1], routes[4])):
+        assert query["provisional"] and not context["focus"]
+        assert query["measurement_id"] == context["candidate"]["measurement_id"]
+        assert query["version"] == context["object"]["version"]
+        assert context["candidate"]["instance_id"] == context["geometry"]["instance_id"]
+    assert routes[1]["geometry"] == routes[2]["geometry"]
+    assert not routes[3]["candidate"]["current"] and "geometry" not in routes[3]
+    assert routes[3]["geometry_skip"] == "measurement_stale"
+    assert routes[3]["next"]["reason"] == "remeasure"
+    assert queries[1]["version"] > queries[0]["version"]
+
+
+def test_multiple_measurements_need_explicit_target_and_clear_is_respected(run):
+    result, _, events, _ = run([
+        [fakes.python_call("o=robot.measure('red block'); other=robot.measure('blue block')")],
+        [fakes.python_call("robot.focus(o, arm='left')")],
+        [fakes.python_call("robot.focus()")],
+        [fakes.finish_call()],
+    ], profile="adaptive", pos_budget_fraction=0)
+    routes = [event for event in events if event["kind"] == "adaptive_route"]
+    for context in (routes[1], routes[3]):
+        assert "geometry" not in context and "candidate" not in context
+        assert context["geometry_skip"] == "no_unique_target"
+    assert routes[1]["next"]["reason"] == "multiple_instances"
+    assert len({item["measurement_id"] for item in routes[1]["choices"]}) == 2
+    assert {item["label"] for item in routes[1]["choices"]} == {"red block", "blue block"}
+    assert all("choices" not in r for r in routes[2:])  # Includes explicit clear.
+    assert routes[2]["focus"]["instance_id"] == routes[2]["geometry"]["instance_id"]
+    queries = [e for e in events if e["kind"] == "adaptive_geometry"]
+    assert [q["provisional"] for q in queries] == [True, False]
+    assert result["research"]["adaptive"]["events"]["automatic_queries"] == 2
+
+
+def test_new_search_retires_provisional_geometry(run):
+    _, _, events, _ = run([
+        [fakes.python_call("o=robot.measure('red block')")],
+        [call("Visual_Grounding_Tool", query="blue block", camera="head")],
+        [fakes.finish_call()],
+    ], profile="adaptive", pos_budget_fraction=0)
+    routes = [event for event in events if event["kind"] == "adaptive_route"]
+    assert routes[1]["candidate"] and routes[1]["geometry"]
+    assert "candidate" not in routes[2] and "geometry" not in routes[2]
+
+
+def test_provisional_target_does_not_get_credit_for_gripper_actions(run):
+    _, _, events, _ = run([
+        [fakes.python_call("o=robot.measure('red block')")],
+        [fakes.python_call("robot.gripper('left', .28)")],
+        [fakes.python_call("robot.gripper('left','close')")],
+        [fakes.finish_call()],
+    ], profile="adaptive", pos_budget_fraction=0)
+    routes = [event for event in events if event["kind"] == "adaptive_route"]
+    assert routes[2]["partial_opening"]["goal"] == .28
+    assert "partial_opening" not in routes[3]
+    effects = [event for event in events if event["kind"] == "object_effect"]
+    assert [(event["outcome"], event["instance_id"]) for event in effects] == [("empty_grasp", None)]
+
+
+def test_automatic_geometry_reaches_both_reviewers_once(run):
+    replies = [[fakes.python_call("o=robot.measure('red block')")]]
+    replies.extend([fakes.python_call("robot.state()")] for _ in range(3))
+    result, asked, events, _ = run(replies + [submit(candidate()), submit(audit()), [fakes.finish_call()]],
+                                    profile="adaptive", paired_request_limit=32)
+    reviews = [messages[-1]["content"][0]["text"] for tools, messages in asked if "submit_harness_state" in tools]
+    assert len(reviews) == 2
+    for text in reviews:
+        context = json.loads(text.split("\nAttached image")[0])["operation_context"]
+        assert context["candidate"]["provisional"]
+        assert context["geometry"]["operation"] == "grasp"
+        assert "best" not in context["geometry"]
+    assert result["research"]["adaptive"]["events"]["automatic_queries"] == 1
+    assert any(event["kind"] == "adaptive_route" and event["reviewed"] for event in events)
 
 
 def test_adaptive_release_audit_and_evidence(run, synthetic_hold):
@@ -105,6 +198,58 @@ def test_adaptive_release_audit_and_evidence(run, synthetic_hold):
     assert any(e["kind"] == "adaptive_effect_review" and e["effect"]["status"] == "violated" for e in events)
     assert [e["outcome"] for e in events if e["kind"] == "object_effect"] == ["holding", "release"]
     assert "attempt_feedback" in str(asked[1][1])
+
+
+def test_release_during_move_requires_post_motion_view(run, synthetic_hold):
+    result, _, events, _ = run([
+        [fakes.python_call("o=robot.measure('red block'); robot.focus(o, arm='left'); "
+                           "assert robot.gripper('left','close').holding")],
+        [fakes.python_call("robot.goto('left', by=(0,0,.01), grip='open', dry_run=True)")],
+        [fakes.python_call("robot.goto('left', by=(0,0,.01), grip='open')")],
+        [fakes.python_call("robot.look('head')")],
+        [fakes.finish_call()],
+    ], profile="adaptive", pos_budget_fraction=0)
+    routes = [event for event in events if event["kind"] == "adaptive_route"]
+    assert [event["next"]["reason"] for event in routes[2:]] == ["test_lift", "release", "placement_check"]
+    assert routes[3]["attempt"]["outcome"] == "released_unverified"
+    assert routes[3]["unverified_reports"][0]["instance_id"] == routes[1]["focus"]["instance_id"]
+    assert result["research"]["adaptive"]["events"]["release"] == 1
+    assert not result["research"]["adaptive"]["audited_goal_events"]
+
+
+def test_distinct_camera_views_do_not_count_as_static(run):
+    views = ["head", "left_wrist", "right_wrist", "right_wrist", "right_wrist"]
+    script = [[fakes.python_call(f"robot.look('{camera}')")] for camera in views]
+    _, _, events, _ = run(script + [[fakes.finish_call()]], profile="adaptive", pos_budget_fraction=0)
+    attempts = [event["attempt"] for event in events if event["kind"] == "adaptive_attempt"]
+    assert [attempt["progress"]["info"] for attempt in attempts] == [True, True, True, False, False]
+    assert [attempt["pattern"] for attempt in attempts] == [None, None, None, None, "static"]
+
+
+def test_derived_and_pre_motion_views_are_not_new_information(run):
+    _, _, events, _ = run([
+        [fakes.python_call("robot.look('head', grid=True)")],
+        [fakes.python_call("robot.look('head'); robot.wait(1)")],
+        [fakes.python_call("robot.look('head')")],
+        [fakes.python_call("robot.wait(1); robot.look('head')")],
+        [fakes.finish_call()],
+    ], profile="adaptive", pos_budget_fraction=0)
+    attempts = [event["attempt"] for event in events if event["kind"] == "adaptive_attempt"]
+    assert [attempt["progress"]["info"] for attempt in attempts] == [False, False, True, True]
+
+
+def test_stalled_probes_trigger_a_single_read_only_comparison(run):
+    replies = [[fakes.python_call("o=robot.measure('red block'); robot.focus(o, arm='left')")]]
+    replies.extend([fakes.python_call("print(robot.state().left.at)")] for _ in range(7))
+    result, _, events, _ = run(replies + [[fakes.finish_call()]], profile="adaptive", pos_budget_fraction=0)
+    routes = [event for event in events if event["kind"] == "adaptive_route"]
+    assert routes[-1]["attempt"]["pattern"] == "exploration_stall"
+    assert routes[-1]["geometry"]["operation"] == "grasp"
+    assert result["research"]["adaptive"]["events"]["automatic_queries"] == 2
+    queries = [i for i, event in enumerate(events) if event["kind"] == "adaptive_geometry"]
+    second = events.index(routes[1])
+    assert queries[-1] < second  # No additional query during the seven subsequent probes.
+    assert result["step"] == 0 and not result["research"]["maintenance_calls"]
 
 
 def test_trial_lift_displacement_is_only_advisory():
@@ -148,3 +293,90 @@ def test_relation_router_and_traps():
     assert route({}, geometry=estimate, release={"phase": "need_view"})["reason"] == "release"
     assert route({"pattern": "cycle", "route": "repair", "advice": "break cycle"},
                  geometry={"operation": "grasp", "status": "estimated"})["mode"] == "repair"
+
+
+def test_same_cell_wrist_refresh_replaces_advice(run, scene_and_table):  # noqa: F811
+    _, table = scene_and_table
+    table.task = "general_pickup"
+    result, asked, events, _ = run([
+        [fakes.python_call("""
+o = robot.measure("red block", cams=["head"])
+assert o.guidance["current"] and o.guidance["provisional"]
+assert o.guidance["geometry"]["status"] == "needs_observation"
+assert o.guidance["wrist_view"]["arm"] in ("left", "right")
+refreshed = robot.reobserve(o.id)["measurement"]
+assert refreshed.id == o.id and refreshed.guidance["views"] >= 2
+assert refreshed.guidance["geometry"]["step"] > o.guidance["geometry"]["step"]
+refreshed.guidance["geometry"]["status"] = "tampered"
+""")],
+        [fakes.finish_call()],
+    ], profile="adaptive", pos_budget_fraction=0)
+    assert "# 3. The `robot` API" in asked[0][1][0]["content"]
+    assert sum(e["kind"] == "goto" for e in events) == 1
+    route = [e for e in events if e["kind"] == "adaptive_route"][-1]
+    assert route["geometry"]["status"] != "tampered" and result["step"] > 0
+
+
+def test_agp_stall_has_specific_recovery_and_resets_on_new_source(run):
+    calls = ["o = robot.measure('red block', cams=['head'])"] + ["w = robot.agp(o)"]
+    calls += ["print(w.pixels('head').shape)"] * 2
+    calls += ["o = robot.remeasure(o.id, cams=['head'])"]
+    _, _, events, _ = run([[fakes.python_call(c)] for c in calls] + [[fakes.finish_call()]],
+                          profile="adaptive", pos_budget_fraction=0)
+    routes = [e["next"] for e in events if e["kind"] == "adaptive_route"]
+    assert routes[-2]["reason"] == "agp_stall" and "row,col" in routes[-2]["advice"]
+    assert routes[-1]["reason"] != "agp_stall"
+
+
+def test_partial_lift_requires_replanning():
+    partial = dict(status="estimated", operation="grasp", best=dict(lift_status="trial_only"))
+    assert route({}, geometry=partial)["reason"] == "partial_lift"
+
+
+def test_relative_measurements_trigger_one_budgeted_review(run):
+    result, asked, events, _ = run([
+        [fakes.python_call("""
+obj = robot.measure('red block')
+base = robot.measure('blue block')
+assert obj.id != base.id
+robot.focus(obj, operation='stack', reference=base)
+""")],
+        submit(candidate()), submit(audit()), [fakes.finish_call()],
+    ], profile="adaptive", paired_request_limit=32)
+    reviews = [messages[-1]["content"][0]["text"] for tools, messages in asked if "submit_harness_state" in tools]
+    assert len(reviews) == 2 and result["research"]["maintenance_rounds"] == 1
+    for text in reviews:
+        context = json.loads(text.split("\nAttached image")[0])["operation_context"]
+        assert context["geometry"]["reference_id"] == context["focus"]["reference"]
+        assert context["geometry"]["operation"] == "stack"
+        assert "placement_center_xyz" not in context["geometry"]
+    assert [e["event"] for e in events if e["kind"] == "pos_schedule" and e["admitted"]] == ["relative_operation"]
+    assert result["step"] == 0
+
+
+def test_failure_and_stall_override_repeated_geometry_without_approving_lift():
+    for status in ("estimated", "needs_observation", "no_candidate"):
+        geometry = dict(operation="grasp", status=status)
+        if status == "estimated":
+            geometry["best"] = dict(lift_status="trial_only", tilt_preview={"pitch": 80})
+            assert route({}, geometry=geometry)["reason"] == "tilt_option"
+        blocked = dict(outcome="blocked", pattern="static", failures=2, advice="inspect")
+        assert route(blocked, geometry=geometry)["reason"] == "blocked"
+        assert route(blocked, geometry=geometry)["request_review"]
+        for pattern in ("preview_loop", "exploration_stall", "static", "cycle"):
+            attempt = dict(outcome="observed", pattern=pattern, advice="change approach")
+            decision = route(attempt, geometry=geometry)
+            assert decision["reason"] == pattern and decision["mode"] == "repair"
+            assert "change approach" in decision["advice"]
+            assert decision["request_review"] == (status != "estimated")
+            assert route(attempt, geometry=geometry, pending="holding")["reason"] == "test_lift"
+            assert route(attempt, geometry=geometry, pending="lifted_unverified")["reason"] == "verify_displacement"
+
+
+def test_no_review_on_turn_clock_alone(run, scene_and_table):  # noqa: F811
+    _, table = scene_and_table
+    table.instruction = "Pick up the red block by 10 cm."
+    replies = [[fakes.python_call("robot.wait(1); robot.look('head')")] for _ in range(12)]
+    out, _, events, _ = run(replies + [[fakes.finish_call()]], "adaptive", paired_request_limit=32)
+    assert out["turns"] == 13 and not out["research"]["maintenance_calls"]
+    assert not [e for e in events if e["kind"] == "pos_schedule" and e["admitted"]]

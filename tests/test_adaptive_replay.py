@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from bench.replay_adaptive import analyze, replay
+from bench.replay_adaptive import ABLATIONS, analyze, episode_digest, replay
 from hexashell.research import modules
 
 
@@ -20,15 +20,27 @@ def _write(root, mode, *, name=None, cap=5, passed=False, **changes):
     events = [dict(kind="start"), dict(kind="request"), dict(kind="reply")]
     if mode != "off":
         result["research"] = dict(modules=sorted(modules(mode)), http_attempts=1)
-    if mode == "adaptive":
-        result["research"]["adaptive"] = dict(routes={"observe": 1}, attempts={"cells": 1},
-                                              audited_goal_events=1, events={"measurements": 3})
-        events.extend([dict(kind="adaptive_route", next={"mode": "observe"}),
-                       dict(kind="adaptive_attempt", sequence=1, attempt=dict(pattern="cycle", outcome="empty_grasp")),
-                       dict(kind="adaptive_effect_review", sequence=1, effect={"status": "satisfied"})])
+        events.append(dict(kind="research_initialized", modules=sorted(modules(mode))))
+    if mode in ABLATIONS:
+        cells = int("pos" in modules(mode))
+        result["research"]["adaptive"] = dict(routes={"observe": 1}, attempts={"cells": cells},
+                                              audited_goal_events=cells, events={"measurements": 3})
+        events.append(dict(kind="adaptive_route", next={"mode": "observe"}))
+        if cells:
+            events.extend([dict(kind="adaptive_attempt", sequence=1, attempt=dict(pattern="cycle", outcome="empty_grasp")),
+                           dict(kind="adaptive_effect_review", sequence=1, effect={"status": "satisfied"})])
     (folder / "result.json").write_text(json.dumps(result))
     (folder / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
     return folder
+
+
+def test_minimal_is_not_pooled_with_full_or_adaptive(tmp_path):
+    for mode in ("minimal", "full", "adaptive"):
+        _write(tmp_path, mode)
+    report = analyze([tmp_path])
+    assert not report["excluded"]
+    assert set(report["by_mode"]) == {"minimal", "full", "adaptive"}
+    assert len(report["matched"]) == 3
 
 
 def test_unique_modes_match_only_under_same_effective_budget_and_settings(tmp_path):
@@ -136,3 +148,75 @@ def test_native_attempt_count_must_match_events(tmp_path):
     path.write_text(json.dumps(record))
     out = analyze([tmp_path])
     assert not out["runs"] and "native request trace" in out["excluded"][0]["reason"]
+
+
+@pytest.mark.parametrize(("module", "event"), [
+    ("pos", "pos_image"), ("pos", "progress_feedback"), ("openvl", "openvl_measurement_linked"),
+    ("openvl", "adaptive_follow"), ("gaph", "adaptive_held_lift"), ("gaph", "minimal_fast"),
+])
+def test_an_ablated_module_must_not_appear_in_events(tmp_path, module, event):
+    folder = _write(tmp_path, "adaptive_no_" + module)
+    with (folder / "events.jsonl").open("a") as f:
+        print(json.dumps(dict(kind=event)), file=f)
+    report = analyze([tmp_path])
+    assert not report["runs"] and "Disabled " + module in report["excluded"][0]["reason"]
+
+
+def test_quartet_must_be_unique_and_from_one_suite(tmp_path):
+    for i, subset in enumerate((ABLATIONS[:2], ABLATIONS[2:], ABLATIONS)):
+        dest = tmp_path / str(i)
+        dest.mkdir()
+        for mode in subset:
+            _write(dest, mode)
+        if i == 2:
+            _write(dest, "adaptive_no_pos", name="duplicate")
+        members = {p.name: episode_digest(p) for p in dest.iterdir()}
+        (dest / "suite.json").write_text(json.dumps(dict(id=str(i), source_sha256="test", members=members)))
+    report = analyze([tmp_path])
+    assert not report["excluded"]
+    assert not report["ablation"]["complete"]
+    assert len(report["ablation"]["incomplete"]) == 3
+
+
+def test_native_prompt_profile_and_motion_denominators(tmp_path):
+    _write(tmp_path, "minimal", passed=True)
+    folder = _write(tmp_path, "minimal_native", passed=True)
+    with (folder / "events.jsonl").open("a") as f:
+        def event(kind, **data):
+            print(json.dumps(dict(kind=kind, arm="left", **data)), file=f)
+        event("goto_refused", dry_run=True)
+        event("goto_refused", dry_run=False)
+        event("gripper", goal=.34, holding=False, steps=3)
+        for holding in (False, False, True):
+            event("gripper", goal=0, holding=holding, steps=3)
+        event("goto", dropped=True, steps=2)
+        event("goto", dropped=True, steps=2)
+    data = analyze([tmp_path])
+    assert not data["excluded"] and data["matched"][0]["both_success"] == 1
+    empty = data["by_mode"]["minimal"]["observed"]
+    assert empty["first_close_holding"]["rate"] is None
+    group = data["by_mode"]["minimal_native"]
+    assert group["means"]["refused_moves"] == group["means"]["refused_previews"] == 1
+    observed = group["observed"]
+    assert observed["first_close_holding"] == dict(count=0, total=1, rate=0.)
+    assert observed["drop_after_hold"] == dict(count=1, total=1, rate=1.)
+    assert observed["holding_after_repeated_empty"] == dict(count=1, total=1, rate=1.)
+    assert observed["refused_motion"]["total"] == 3
+
+
+@pytest.mark.parametrize("mode,kind", [
+    ("adaptive_no_openvl", "held_pose"),
+    ("adaptive_no_openvl", "held_pose_observation"),
+    ("adaptive_no_openvl", "held_pose_rebound"),
+    ("adaptive_no_openvl", "adaptive_release_displacement"),
+    ("adaptive_no_openvl", "adaptive_carry_preview"),
+    ("adaptive_no_gaph", "adaptive_carry_preview"),
+])
+def test_disabled_module_cannot_publish_held_object_events(tmp_path, mode, kind):
+    folder = _write(tmp_path, mode)
+    assert not analyze([folder])["excluded"]
+    with (folder / "events.jsonl").open("a") as stream:
+        stream.write(json.dumps({"kind": kind}) + "\n")
+    replayed = analyze([folder])
+    assert not replayed["runs"]
+    assert kind in str(replayed["excluded"])

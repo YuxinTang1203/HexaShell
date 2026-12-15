@@ -684,7 +684,7 @@ class Driver:
         if point[2] < table_z + 0.003:
             return self._refused(arm, point, want, pose_now, [
                 f"z {point[2]:.3f} is at or below the table top ({table_z:.3f}); the grasp point must stay above it"],
-                self._alternatives(arm, point, want, q_now), dry_run=dry_run)
+                self._alternatives(arm, point, want, q_now, path, gentle), dry_run=dry_run)
 
         # equivalent targets: an open, empty gripper may also arrive with its fingers half a turn round
         opening_after = self.grip_goal[arm] if goal_grip is None else goal_grip
@@ -721,7 +721,7 @@ class Driver:
                          "too, it turns)")
         if rank[0] == 2:
             reason = _miss_reason(sol, chain, goal, found)
-            alternatives = self._alternatives(arm, point, want, q_now)
+            alternatives = self._alternatives(arm, point, want, q_now, path, gentle)
             return self._refused(arm, point, want, pose_now, [reason], alternatives, dry_run=dry_run)
         final_pose = chain.grasp_pose(sol.q)
         if rank[0] == 1:
@@ -791,8 +791,8 @@ class Driver:
         start_actions = self.actions
         # a release on the way (see FREE_GAP_M): the width it holds; a descent with the gripper open and
         # empty (see OPEN_RAISE_LAG_M)
-        released = (self.held_width[arm] if not contact and self.carrying(arm) and goal_grip is not None
-                    and goal_grip > 0.05 else None)
+        held_before_open = (self.held_width[arm] if goal_grip is not None and goal_grip > 0.05
+                            and self.carrying(arm) else None)
         open_descent = (not contact and not self.squeezing(arm) and self.now.arms[arm].gripper >= 0.3
                         and opening_after > 0.05 and point[2] <= pose_now[2, 3] - DESCENT_M)
         if goal_grip is not None:
@@ -907,8 +907,8 @@ class Driver:
         shifted = "" if dropped else self._shifted(arm)
         if shifted:
             notes.append(shifted)
-        caught = (released is not None and reading.gripper < goal_grip - RELEASE_SHORT
-                  and self.rig.gripper.gap(reading.gripper, False) < released + FREE_GAP_M)
+        caught = (not contact and held_before_open is not None and reading.gripper < goal_grip - RELEASE_SHORT
+                  and self.rig.gripper.gap(reading.gripper, False) < held_before_open + FREE_GAP_M)
         if caught:
             notes.append(short_open_note(reading.gripper, pose[2, 3] <= self.rig.table_z + NEAR_TABLE_M, caught=True))
         halt = "Dropped" if stop == "keeper" else ""
@@ -921,7 +921,10 @@ class Driver:
         # the cell, and said to be suspect after a stop held up that far
         self.tips[arm] = lag_mm if resting and not halt else None
         self.short[arm] = lag_mm if held_up and lag_mm >= SUSPECT_LAG_MM else None
+        release_report = bool(held_before_open is not None and not (blocked or dropped or halt)
+                              and self.rig.gripper.gap(reading.gripper, False) > held_before_open)
         move = Move(arm=arm, reached=err_m <= REACH_M and err_deg <= REACH_DEG, moved=True,
+                    release_report=release_report,
                     target=tuple(round(float(v), 4) for v in point), target_angles=want,
                     at=tuple(round(float(v), 4) for v in pose[:3, 3]), angles=display_angles(pose[:3, :3]),
                     err_mm=1000 * err_m, err_deg=err_deg, steps=self.actions - start_actions,
@@ -1072,19 +1075,33 @@ class Driver:
         tilt = tilt_deg(reached, asked)
         return f"; it tilts what it holds by {tilt:.0f}°" if tilt >= TILT_NOTE_DEG else ""
 
-    def _refused(self, arm, point, want, pose_now, notes, alternatives=(), dry_run=False) -> Move:
+    def _refused(self, arm, point, want, pose_now, notes, alternatives=None, dry_run=False) -> Move:
+        texts, preview = alternatives if alternatives is not None else ([], None)
         move = Move(arm=arm, reached=False, moved=False, target=tuple(float(v) for v in point),
                     target_angles=tuple(want), at=tuple(float(v) for v in pose_now[:3, 3]),
                     angles=display_angles(pose_now[:3, :3]), dry_run=dry_run, notes=list(notes),
-                    alternatives=list(alternatives), steps_left=self.steps_left())
+                    alternatives=texts, alternative_preview=preview, steps_left=self.steps_left())
         self.log({"kind": "goto_refused", "arm": arm, "target": list(map(float, point)), "angles": list(want),
                   "notes": list(notes), "dry_run": bool(dry_run)})
         return move
 
-    def _alternatives(self, arm: str, point, want, q_now) -> list[str]:
-        """Nearby poses that are reachable: a flatter pitch at the same point, another yaw, another height."""
+    def _alternatives(self, arm: str, point, want, q_now, path, gentle) -> tuple[list[str], dict | None]:
+        """Keep the first eligible same-arm endpoint alongside the usual ordered descriptions."""
         chain = self.chains[arm]
         out = []
+        preview = None
+        height_only = self.carrying(arm) or self.holding(arm) is not False
+
+        def offer(text, z=point[2], angles=want):
+            nonlocal preview
+            out.append(text)
+            if preview is not None or (height_only and (angles != want or z == point[2])):
+                return
+            # Retain the solved coordinates directly. A preview must never inherit a grip command.
+            preview = dict(arm=arm, xyz=(float(point[0]), float(point[1]), float(z)),
+                           pitch=angles[0], yaw=angles[1], roll=angles[2],
+                           path=path, gentle=bool(gentle), dry_run=True)
+
         pitch, yaw, roll = want
         low = ik.lowest_z(rotation_of(*want), self.rig)
         lowest = None  # too low for these angles: then the lowest height that works comes first
@@ -1092,19 +1109,21 @@ class Driver:
             sol, _ = ik.solve(chain, homogeneous(rotation_of(*want), [point[0], point[1], z]), q_now)
             if sol.reached and sol.clear:
                 lowest = f"z {z:.3f} (the lowest the fingertips clear the table at these angles)"
-                out.append(lowest)
+                offer(lowest, z)
                 break
         # another height (text, whether it goes last): pointing steeply down, one that keeps the pitch
         # comes before a flatter pitch; while holding, a lower one comes last
         heights = [] if lowest else self._heights(arm, point, want, q_now)
         if pitch >= REACH_LOWER_PITCH:
-            out += [text for text, last in heights if not last]
-            heights = [(text, last) for text, last in heights if last]
+            for text, last, z in heights:
+                if not last:
+                    offer(text, z)
+            heights = [item for item in heights if item[1]]
         for p in (60.0, 45.0, 30.0, 0.0):
             if p < pitch - 5.0:
                 sol, _ = ik.solve(chain, homogeneous(rotation_of(p, yaw, roll), point), q_now)
                 if sol.reached and sol.clear:
-                    out.append(f"pitch {p:.0f} at the same point")
+                    offer(f"pitch {p:.0f} at the same point", angles=(p, yaw, roll))
                     break
         # another yaw at the same point and pitch (R0 never offered one: in organize_table 27 refusals
         # said "nothing close" while yaw 0 was reachable)
@@ -1112,9 +1131,11 @@ class Driver:
             other_yaw = (yaw + turn + 180.0) % 360.0 - 180.0
             sol, _ = ik.solve(chain, homogeneous(rotation_of(pitch, other_yaw, roll), point), q_now)
             if sol.reached and sol.clear:
-                out.append(f"yaw {other_yaw:.0f} at the same point and pitch")
+                offer(f"yaw {other_yaw:.0f} at the same point and pitch", angles=(pitch, other_yaw, roll))
                 break
-        out += [text for text, last in heights if not last]
+        for text, last, z in heights:
+            if not last:
+                offer(text, z)
         other = "right" if arm == "left" else "left"
         sol, _ = ik.solve(self.chains[other], homogeneous(rotation_of(*want), point), self.now.arms[other].joints)
         # holding, the other arm gets there only by a hand-over, offered only when nothing else is
@@ -1123,7 +1144,9 @@ class Driver:
         hand_over = sol.reached and sol.clear and self.carrying(arm)
         if sol.reached and sol.clear and not hand_over:
             out.append(f"the {other} arm reaches this exact pose")
-        out += [text for text, last in heights if last]
+        for text, last, z in heights:
+            if last:
+                offer(text, z)
         left = self.steps_left()
         # (not to a hand that holds something: fill_pen_holder R3 offered the hand holding the holder)
         if (hand_over and not out and not self.offered and not self.carrying(other)
@@ -1133,10 +1156,10 @@ class Driver:
                        "it and grip it with that arm (a hand-over costs 70-110 steps)")
         if not out:
             out.append("nothing close: move the object nearer (push or hand it over) or use the other arm")
-        return out
+        return out, preview
 
-    def _heights(self, arm: str, point, want, q_now) -> list[tuple[str, bool]]:
-        """Other heights at the same x, y and angles that goto lands on, as (text, whether it goes last).
+    def _heights(self, arm: str, point, want, q_now) -> list[tuple[str, bool, float]]:
+        """Other heights at the same x, y and angles, as (text, whether it goes last, height).
 
         On the way up, the highest it reaches below the target - not below the hand (R0 offered "a
         rise" that did not rise), except pointing steeply down with nothing held, where the top-down
@@ -1157,18 +1180,18 @@ class Driver:
             if lower is None:
                 return []
             z, remark = lower
-            return [(f"z {z:.3f} (same x, y and angles: about as high as it reaches there{remark})", False)]
+            return [(f"z {z:.3f} (same x, y and angles: about as high as it reaches there{remark})", False, z)]
         out = []
         if lower is not None:
             z, remark = lower
             goes = f"; what it holds goes {100 * (point[2] - z):.0f} cm lower" if holding else ""
-            out.append((f"z {z:.3f} (same x, y and angles{goes}{remark})", holding))
+            out.append((f"z {z:.3f} (same x, y and angles{goes}{remark})", holding, z))
             if not holding:
                 return out
         higher = self._height(arm, point, want, q_now, [0.03, 0.06])
         if higher is not None:
             z, remark = higher
-            out.insert(0, (f"z {z:.3f} (same x, y and angles{remark})", False))
+            out.insert(0, (f"z {z:.3f} (same x, y and angles{remark})", False, z))
         return out
 
     def _height(self, arm: str, point, want, q_now, offsets) -> tuple[float, str] | None:

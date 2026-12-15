@@ -7,16 +7,55 @@ Replay cannot change recorded actions or estimate their response to a new interv
 from __future__ import annotations
 
 import argparse
+import json
 from collections import Counter, defaultdict
 from hashlib import sha256
 from itertools import combinations
-import json
 from math import isfinite
 from pathlib import Path
 from statistics import mean
 
 from hexashell.research import modules
 from hexashell.research.pos.attempts import AttemptTracker
+
+ABLATIONS = ("adaptive", "adaptive_no_pos", "adaptive_no_openvl", "adaptive_no_gaph")
+
+
+def _check_ablation(mode, research, counts):
+    """Disabled modules must be absent even when their counters happen to be zero."""
+    if mode not in ABLATIONS[1:]:
+        return
+    disabled = mode.removeprefix("adaptive_no_")
+    forbidden = {
+        "pos": {"progress_feedback", "adaptive_attempt", "adaptive_effect_review"},
+        "openvl": {"adaptive_follow", "adaptive_outcome", "adaptive_identity_revoked", "adaptive_reassociated",
+                   "held_pose", "held_pose_observation", "held_pose_rebound", "adaptive_release_displacement",
+                   "adaptive_carry_preview"},
+        "gaph": {"minimal_fast", "minimal_agp", "adaptive_geometry", "adaptive_held_lift", "adaptive_plan_check", "adaptive_plan_retired", "adaptive_carry_preview"},
+    }[disabled]
+    leaked = sorted(k for k in counts if k.startswith(disabled + "_") or k in forbidden)
+    if (leaked or disabled in research
+            or (disabled == "pos" and research.get("maintenance_calls", 0))
+            or (disabled == "gaph" and research["adaptive"]["events"].get("automatic_queries", 0))):
+        raise ValueError(f"Disabled {disabled} active in {mode}: {leaked}")
+
+
+def _suite(folder):
+    """A suite owns per-run directories and their single episode subdirectories."""
+    for root in (folder.parent, folder.parent.parent):
+        file = root / "suite.json"
+        if file.is_file():
+            data = json.loads(file.read_text())
+            if not data["id"] or not data["source_sha256"]:
+                raise ValueError("Missing suite ID or source digest")
+            if data["members"].get(str(folder.relative_to(root))) != episode_digest(folder):
+                raise ValueError("Unregistered or altered suite member")
+            return dict(id=data["id"], source_sha256=data["source_sha256"])
+    return None
+
+
+def episode_digest(folder):
+    return {name: sha256((folder / name).read_bytes()).hexdigest() for name in ("result.json", "events.jsonl")}
 
 
 def replay(events):
@@ -110,29 +149,75 @@ def episode(folder):
     result = json.loads((folder / "result.json").read_text())
     _validate(result)
     settings = result["settings"]
-    selected = modules(settings.get("research", "off"))
-    mode = ("adaptive" if "adaptive" in selected else "full" if len(selected) == 3
-            else ",".join(sorted(selected)) or "off")
+    profile = settings.get("research", "off").lower().strip()
+    selected = modules(profile)
+    if "adaptive" in selected:
+        mode = profile
+    else:
+        mode = next((name for name in ("minimal_native", "minimal") if name in selected),
+                    "full" if len(selected) == 3 else ",".join(sorted(selected)) or "off")
     research = result.get("research", {})
     if selected != set(research.get("modules", [])):
         raise ValueError("research modules disagree with settings")
     cap, protocol = _protocol(result, settings, mode)
+    suite = _suite(folder)
+    if suite:
+        protocol = sha256((suite["id"] + suite["source_sha256"] + protocol).encode()).hexdigest()
     counts, routes = Counter(), Counter()
     attempts, reviews, feedback = [], [], []
     holds = Counter()
+    held, missed = set(), Counter()
     with (folder / "events.jsonl").open() as stream:
         for line in stream:
             e = json.loads(line)
             kind = e["kind"]
             counts[kind] += 1
-            if kind == "progress_feedback" and mode != "adaptive":
+            if kind == "research_initialized" and selected != set(e["modules"]):
+                raise ValueError("research initialization disagrees with settings")
+            if kind == "progress_feedback" and "adaptive" not in selected:
                 feedback.append(e)
-            elif kind == "gripper" and e.get("goal", 1) <= .05 and e.get("steps", 0) > 0:
+            elif kind == "gripper" and e.get("steps", 0) > 0 and not (e.get("refused") or e.get("dry_run")):
+                arm = e.get("arm")
+                held.discard(arm)
+                if e.get("goal", 1) > .05:
+                    holds["opening_commands"] += 1
+                    continue
                 holds["closes"] += 1
-                if e.get("holding") is False:
+                holding = e.get("holding")
+                if holds["closes"] == 1 and type(holding) is bool:
+                    holds["first_known"] = 1
+                    holds["first_holding"] = int(holding)
+                if arm in ("left", "right") and missed[arm] >= 2 and type(holding) is bool:
+                    holds["repeat_retries"] += 1
+                    holds["repeat_holding"] += int(holding)
+                if holding is False:
                     holds["empty"] += 1
-                elif e.get("holding") is True:
-                    holds["holding"] += 1
+                    missed[arm] += 1
+                else:
+                    missed[arm] = 0
+                    if holding is True:
+                        holds["holding"] += 1
+                        if arm in ("left", "right"):
+                            held.add(arm)
+                            holds["trackable_holds"] += 1
+            elif kind == "goto" and e.get("steps", 0) > 0 and not e.get("dry_run"):
+                holds["executed_moves"] += 1
+                if e.get("dropped") and e.get("arm") in held:
+                    holds["drops"] += 1
+                    held.discard(e["arm"])
+            elif kind == "home" and e.get("steps", 0) > 0:
+                arms = e.get("arms", ("left", "right"))
+                for side in ([arms] if isinstance(arms, str) else arms):
+                    held.discard(side)
+                    missed[side] = 0
+            elif kind == "goto_refused" and not e.get("dry_run"):
+                holds["refused_moves"] += 1
+            elif kind == "object_effect":
+                holds["effects"] += 1
+                holds["linked"] += int(e.get("instance_id") is not None)
+            elif kind == "adaptive_geometry":
+                holds["geometry"] += 1
+                holds["with_plan"] += int(bool(e["geometry"].get("best")))
             elif kind == "adaptive_route":
                 routes[e["next"]["mode"]] += 1
             elif kind == "adaptive_attempt":
@@ -152,10 +237,16 @@ def episode(folder):
                    requests=counts["request"], tokens=result["tokens"]["prompt"] + result["tokens"]["completion"],
                    steps=result["step"], review_calls=research.get("maintenance_calls", 0),
                    close_reports=holds["closes"], hold_reports=holds["holding"], empty_reports=holds["empty"],
-                   refused_moves=counts["goto_refused"])
+                   refused_moves=holds["refused_moves"], refused_previews=counts["goto_refused"] - holds["refused_moves"])
     row = dict(run=str(folder), task=result["task"], seed=result["seed"], layout=result["layout"], mode=mode,
-               protocol=protocol, http_limit=cap, success=result["success"], metrics=metrics, end=result["end"])
-    if mode == "adaptive":
+               max_turns=settings["max_turns"], budget_s=settings["budget_s"],
+               protocol=protocol, http_limit=cap, success=result["success"], metrics=metrics, end=result["end"],
+               observations=dict(holds), suite=suite)
+    if "adaptive" in selected:
+        if (suite or mode in ABLATIONS[1:]) and (
+                counts["research_initialized"] != 1 or "http_attempts" not in research):
+            raise ValueError("Missing initialization or HTTP accounting for adaptive comparison")
+        _check_ablation(mode, research, counts)
         adaptive = research["adaptive"]
         if (len(attempts) != adaptive["attempts"]["cells"] or routes != Counter(adaptive["routes"])
                 or sum(routes.values()) < result["turns"]
@@ -175,6 +266,21 @@ def _aggregate(rows):
     wins = sum(r["success"] for r in rows)
     out = dict(episodes=len(rows), successes=wins, success_rate=wins / len(rows), means=metrics,
                scored=sum(r["metrics"]["score"] is not None for r in rows))
+    observations = Counter()
+    for r in rows:
+        observations.update(r["observations"])
+
+    def ratio(n, total):
+        return dict(count=n, total=total, rate=n / total if total else None)
+
+    out["observed"] = dict(
+        first_close_holding=ratio(observations["first_holding"], observations["first_known"]),
+        drop_after_hold=ratio(observations["drops"], observations["trackable_holds"]),
+        holding_after_repeated_empty=ratio(observations["repeat_holding"], observations["repeat_retries"]),
+        refused_motion=ratio(observations["refused_moves"], observations["refused_moves"] + observations["executed_moves"]),
+        linked_effect=ratio(observations["linked"], observations["effects"]),
+        automatic_plan=ratio(observations["with_plan"], observations["geometry"]),
+    )
     replayed = [r["offline_replay"] for r in rows if r.get("offline_replay")]
     if replayed:
         replay_counts = Counter()
@@ -192,6 +298,45 @@ def _aggregate(rows):
         if totals:
             out[field] = dict(totals)
     return out
+
+
+def _paired_delta(pairs):
+    """Full adaptive minus one disabled module, using the same episodes for each difference."""
+    diffs = {}
+    for key in pairs[0][0]["metrics"]:
+        values = [a["metrics"][key] - b["metrics"][key] for a, b in pairs
+                  if a["metrics"][key] is not None and b["metrics"][key] is not None]
+        diffs[key] = round(mean(values), 4) if values else None
+    wins = sum(a["success"] and not b["success"] for a, b in pairs)
+    losses = sum(b["success"] and not a["success"] for a, b in pairs)
+    return dict(n=len(pairs), adaptive_only=wins, ablated_only=losses, ties=len(pairs) - wins - losses,
+                success_rate_delta=(wins - losses) / len(pairs), mean_deltas=diffs)
+
+
+def _ablation(matches):
+    """Never use a historical adaptive result or a partial quartet as a control."""
+    sessions = defaultdict(list)
+    incomplete = []
+    for protocol, group in matches.items():
+        if not any(m in group for m in ABLATIONS[1:]):
+            continue
+        sample = next(iter(group.values()))[0]
+        counts = {m: len(group.get(m, [])) for m in ABLATIONS}
+        if not sample["suite"] or not sample["http_limit"] or set(counts.values()) != {1}:
+            incomplete.append(dict(protocol=protocol, suite=sample["suite"], counts=counts,
+                                   task=sample["task"], seed=sample["seed"], layout=sample["layout"]))
+            continue
+        sessions[sample["suite"]["id"]].append({m: group[m][0] for m in ABLATIONS})
+    complete = []
+    for groups in sessions.values():
+        entries = [g["adaptive"] for g in groups]
+        keys = ("task", "seed", "layout", "http_limit", "max_turns", "budget_s", "protocol")
+        complete.append(dict(
+            suite=entries[0]["suite"], n=len(entries), cases=[{k: r[k] for k in keys} for r in entries],
+            totals={m: _aggregate([g[m] for g in groups]) for m in ABLATIONS},
+            adaptive_minus={m: _paired_delta([(g["adaptive"], g[m]) for g in groups]) for m in ABLATIONS[1:]},
+        ))
+    return dict(complete=complete, incomplete=incomplete)
 
 
 def analyze(roots):
@@ -216,18 +361,25 @@ def analyze(roots):
     pairs = defaultdict(list)
     for by_mode in matches.values():
         for a, b in combinations(sorted(by_mode), 2):
+            if (a in ABLATIONS[1:] or b in ABLATIONS[1:]) and not by_mode[a][0]["suite"]:
+                continue
             # No opportunistic seed matching or arbitrary selection among reruns.
             if len(by_mode[a]) == len(by_mode[b]) == 1:
                 pairs[a, b].append((by_mode[a][0], by_mode[b][0]))
     matched = [dict(modes=[a, b], n=len(rows), protocols=[r["protocol"] for r, _ in rows],
+                    both_success=sum(r["success"] and s["success"] for r, s in rows),
+                    only_success={a: sum(r["success"] and not s["success"] for r, s in rows),
+                                  b: sum(s["success"] and not r["success"] for r, s in rows)},
                     totals={a: _aggregate([r for r, _ in rows]), b: _aggregate([r for _, r in rows])})
                for (a, b), rows in sorted(pairs.items())]
     return dict(note="Descriptive only. Replaying public call windows cannot recover new visual evidence, "
                      "audit progress or estimate online gains. Tokens include cached input. "
                      "Optional progress scores are averaged over scored runs only. "
+                     "Close metrics require separate gripper commands. Drop and retry counts follow arm reports, "
+                     "not verified object identity. Missing denominators yield null. "
                      "Only matched groups share recorded controls and the effective request cap.",
                 runs=runs, excluded=excluded, by_mode={m: _aggregate(rows) for m, rows in modes.items()},
-                matched=matched)
+                matched=matched, ablation=_ablation(matches))
 
 
 if __name__ == "__main__":

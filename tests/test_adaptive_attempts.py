@@ -39,6 +39,20 @@ def test_audited_progress_and_local_motion_are_independent(tracker):
     assert tracker.report()["goal_progress"] == 1
 
 
+def test_moving_open_needs_an_executed_report_on_the_loaded_side(tracker):
+    tracker.update([grip(True)], goal="place", step=1, instance_id=2)
+    move = goto(.2)
+    move["kwargs"]["grip"] = "open"
+    assert tracker.update([move], goal="place", step=2)["outcome"] == "moved"
+    report = dict(move["summary"], arm="left", release_report=True)
+    pair = dict(name="both", stateful=True, summary=dict(left=report, right=goto(.3)["summary"]),
+                arm_instances={"left": 2})
+    attempt = tracker.update([pair], goal="place", step=3)
+    assert attempt["outcome"] == "released_unverified" and attempt["instance_id"] == 2
+    assert not attempt["progress"]["goal"]
+    assert tracker.update([pair], goal="place", step=4)["outcome"] != "released_unverified"
+
+
 def test_doll_sorting_empty_reports_across_retreat_and_new_view(tracker):
     # Public events from seed 0/layout 10. The 40th turn closes *before* retreat.
     def cell(step, *records):
@@ -144,6 +158,46 @@ def test_bounded_failure_history_and_multiple_attempts_in_one_cell(tracker):
     for step in range(91, 108):
         tracker.update([goto(.4)], goal="pick", step=step, instance_id=2)
     assert not tracker.failures(2, "left")
+
+
+def test_unproductive_probes_require_known_evidence_and_reset_on_progress(tracker):
+    from hexashell.research.routing import route
+
+    def probe(info=False, target=1):
+        return tracker.update([dict(name="goto", kwargs={"dry_run": True})], goal="pick",
+                              instance_id=target, step=0, evidence={"info": info})
+
+    for _ in range(6):
+        assert probe(None)["pattern"] != "exploration_stall"
+    for _ in range(5):
+        assert probe()["pattern"] != "exploration_stall"
+    stalled = probe()
+    assert stalled["pattern"] == "exploration_stall" and not stalled["failures"]
+    assert route(stalled)["mode"] == "repair"
+    assert route(stalled, observation={"action": "reuse"})["compute"]
+    assert route(stalled, choice=True)["reason"] == "ambiguity"
+    assert route(stalled, pending="holding")["reason"] == "test_lift"
+    assert not probe(True)["pattern"]
+    for _ in range(5):
+        assert probe()["pattern"] != "exploration_stall"
+    assert not probe(target=2)["pattern"]
+
+
+def test_reachable_previews_are_counted_per_cell_not_per_pose(tracker):
+    preview = dict(name="goto", kwargs={"arm": "right", "dry_run": True}, summary={"reached": True})
+    refused = dict(preview, summary={"reached": False})
+
+    def probe(*calls, info=False):
+        return tracker.update(calls, goal="pick", step=0, evidence={"info": info})
+
+    assert not probe(*([preview] * 8))["pattern"]
+    assert not probe(refused, preview)["pattern"]
+    assert probe(preview)["pattern"] == "preview_loop"
+    assert not probe(preview, info=True)["pattern"]
+    probe(preview)
+    probe(refused)
+    assert probe(preview)["pattern"] != "preview_loop"
+    assert not tracker.report().get("unreachable_or_path")
 
 
 def test_late_audit_clears_only_its_goal_and_never_increments_cells(tracker):

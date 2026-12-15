@@ -21,7 +21,42 @@ from types import SimpleNamespace
 import numpy as np
 
 
-def compare(reference, paths):
+def _minimal_pair(host, target, archived, frames):
+    """Run the frozen two-tool installer, substituting only its episode and motion wiring."""
+    from unittest.mock import patch
+
+    from hexashell.research.gaph import Gaph
+    from hexashell.research.gaph.proxy import MinimalGaphMixin
+    from hexashell.research.gaph.workspace import MinimalWorkspace
+    from hexashell.robot.proxy import Robot
+    from pyrualean import minimal_gaph
+
+    class MinimalRobot(MinimalGaphMixin, Robot):
+        pass
+
+    kit = SimpleNamespace(robo=SimpleNamespace(OPEN=-1))
+    harness = SimpleNamespace(provenance={}, prompt=lambda: "")
+    provider = SimpleNamespace(
+        host=host, log=lambda event: None, _thing=lambda identity: target if str(target.id) == str(identity) else None,
+        shared_frames=lambda thing: archived,
+        primitives=SimpleNamespace(env=SimpleNamespace(get_status=lambda: {"step": target.step})),
+    )
+    with patch.object(minimal_gaph, "bind_planner"), patch.object(minimal_gaph, "install_native"):
+        minimal_gaph.install(kit, harness, provider)
+    current = MinimalRobot(Gaph(host, provider.log, minimal=True).dispatch)
+    for arm in (None, "left", "right"):
+        expected = kit.robo.fast_grasp(str(target.id), arm=arm)
+        if expected:
+            for leg in expected.values():
+                assert leg.pop("gripper") == kit.robo.OPEN
+                leg["grip"] = "open"
+        np.testing.assert_equal(current.fast_grasp(target, arm=arm), expected)
+    old = kit.robo.agp(str(target.id))
+    new = MinimalWorkspace(frames, target.center, (target.id, target.step), check_current=lambda: None)
+    return old, new
+
+
+def compare(reference, paths, *, minimal=False):
     sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(reference / "source/src")]
     from hexashell.motion.rig import ROBODOJO
     from hexashell.research.gaph import Gaph
@@ -72,6 +107,11 @@ def compare(reference, paths):
             snapshot = (target.id, target.step)
             data = dict(snapshot_id=snapshot, sources={}, legal_pairs=legal_pairs(archived, target.center))
             old = ReferenceWorkspace(archived, data, check_current=lambda: None)
+            if minimal:
+                target.size = (m["length_m"], m["width_m"], m["height_m"])
+                target.views = m["camera_views"]
+                old, baseline = _minimal_pair(host, target, archived, frames)
+                counts["minimal_fast_comparisons"] += 3
             section = dict(open_gap_m=ROBODOJO.gripper.open_gap_m,
                            xyz=plan["contact"]["xyz"] if plan else None, yaw=target.grip_yaw)
             new = GeometryWorkspace(frames, target.center, snapshot, check_current=lambda: None, section=section)
@@ -86,6 +126,8 @@ def compare(reference, paths):
             else:
                 assert check["status"] == "unknown" and check["projected_width_m"] is None
                 counts["section_unknown_" + check["reason"]] += 1
+            if minimal:
+                new = baseline
             equal(old.cameras, new.cameras)
             equal(old.pairs, new.pairs)
             layouts[path.parents[2].name] += 1
@@ -119,6 +161,7 @@ def compare(reference, paths):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, required=True, help="Root of the original transfer study")
+    parser.add_argument("--minimal", action="store_true", help="Also exercise PyRUA minimal_gaph.install and both arms")
     parser.add_argument("--panel", type=Path, help="Defaults to outputs/reach/pickup-six-v1 under the reference")
     args = parser.parse_args()
     reference = args.reference.resolve()
@@ -128,7 +171,7 @@ def main():
         print(json.dumps(dict(status="skipped", reason="Reference source or panel absent",
                               reference=str(reference), panel=str(panel))))
         return
-    print(json.dumps(compare(reference, paths), sort_keys=True))
+    print(json.dumps(compare(reference, paths, minimal=args.minimal), sort_keys=True))
 
 
 if __name__ == "__main__":

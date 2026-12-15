@@ -25,6 +25,9 @@ def submit(value):
 
 def test_profiles():
     assert modules("full") == modules("pos, OpenVL, gaph")
+    assert modules(" MINIMAL ") == modules("full") | {"minimal"}
+    with pytest.raises(ValueError):
+        modules("minimal,adaptive")
     assert not modules("off")
     with pytest.raises(ValueError):
         modules("pos,typo")
@@ -98,6 +101,98 @@ def run(tmp_path, monkeypatch, scene_and_table):  # noqa: F811
         return result, asked, events, cells
 
     return start
+
+
+def test_minimal_fast_and_agp_are_optional_without_adaptive_routing(run):
+    result, asked, events, _ = run([
+        [fakes.python_call("""
+assert not hasattr(robot, 'focus') and not hasattr(robot, 'task_geometry')
+target = robot.measure('red block', cams=['head'])
+assert target.found and len(target.views) == 1
+""")],
+        [fakes.python_call("""
+workspace = robot.agp(target.id)
+assert workspace.cameras == ('cam_head',)
+assert not hasattr(workspace, 'grip_section')
+assert workspace.on_plane('head', workspace.pixels('head'), target.top)['valid'].any()
+plan = robot.fast_grasp(target)
+assert plan['contact']['xyz'][:2] == list(target.center_xyz[:2])
+assert abs(plan['pregrasp']['xyz'][2] - target.top - .090) < 1e-7
+assert plan['pregrasp']['grip'] == plan['contact']['grip'] == 'open'
+assert plan['contact']['path'] == 'line'
+assert robot.goto(**plan['pregrasp'], dry_run=True).dry_run
+""")],
+        [fakes.python_call("""
+target = robot.measure(target)
+try:
+    workspace.mask('head')
+except ValueError:
+    print('expired')
+else:
+    raise AssertionError('workspace survived replacement')
+""")],
+        [fakes.finish_call()],
+    ], profile="minimal", budget_s=480, request_timeout_s=90, paired_request_limit=32)
+    stats = result["research"]
+    assert not stats["maintenance_calls"] and len(asked) == 4 and result["step"] == 0
+    assert stats["gaph"] == dict(fast_calls=1, fast_plans=1, agp_opened=1, hints=0)
+    assert "execution_patterns" not in stats and "adaptive" not in stats
+    assert not any(event["kind"] in ("adaptive_route", "gaph_hint", "gaph_query") for event in events)
+    assert "Optional GAPH tools" in str(asked[0][1])
+    assert "# 3. The `robot` API" in asked[0][1][0]["content"]
+    assert "grip_section" not in str(asked[0][1])
+    initial = next(event for event in events if event["kind"] == "pos_schedule")
+    assert not initial["admitted"] and initial["reserve_s"] == 32 and initial["allowance_s"] == 64
+
+
+def test_minimal_pickup_preserves_recovery_and_reobserves_selected_instance(run, scene_and_table):  # noqa: F811
+    _, table = scene_and_table
+    table.task = "general_pickup"
+    result, asked, events, _ = run([
+        [fakes.python_call("target = robot.measure('red block', cams=['head'])")],
+        [fakes.python_call("""
+result = robot.reobserve(target.id)
+assert result['move'].ok
+assert result['measurement'].id == target.id
+assert len(result['measurement'].views) >= 2
+try:
+    robot.reobserve(target.id)
+except ValueError:
+    print('no longer suggested')
+else:
+    raise AssertionError('replayed a replaced view suggestion')
+""")],
+        [fakes.finish_call()],
+    ], profile="minimal", pos_budget_fraction=0)
+    system = asked[0][1][0]["content"]
+    assert "# 3. Pickup controls" in system and "# 6. Checking and recovering" in system
+    assert "# 3. The `robot` API" not in system
+    assert "# Task card" in str(asked[0][1])
+    assert len([event for event in events if event["kind"] == "goto"]) == 1
+    assert result["step"] > 0 and result["research"]["pos"]["motion_epoch"] == 1
+    assert result["research"]["openvl"]["events"]["measurement_linked"] == 2
+
+
+def test_minimal_selected_mask_and_independent_completion_review(run):
+    result, _, events, _ = run([
+        [call("Visual_Grounding_Tool", query="red block", camera="head")],
+        [fakes.python_call("""
+target = robot.locate_candidate('segment_red_block', 1)
+assert target.found and robot.fast_grasp(target.id, arm='left')['contact']['arm'] == 'left'
+robot.look('head')
+""")],
+        [fakes.finish_call("success")],
+        submit(candidate("obs-2-image-0")),
+        submit(final_review("obs-2-image-0")),
+        [fakes.finish_call("stuck")],
+    ], profile="minimal", budget_s=480, request_timeout_s=90, paired_request_limit=32)
+    assert result["finish"]["status"] == "success" and not result["success"]
+    assert result["research"]["maintenance_calls"] == 2
+    assert result["research"]["pos"]["revision"] == 1
+    assert result["research"]["openvl"]["autonomous_tool_calls"] == 1
+    assert [event["event"] for event in events if event["kind"] == "pos_schedule" and event["admitted"]] == [
+        "completion_request"
+    ]
 
 
 def test_all_modules_one_episode(run):
@@ -676,3 +771,19 @@ def test_release_review_only_references_attached_views(run, synthetic_hold, obsc
         assert check["images"] == ([] if obscure else ["obs-1-image-0"])
         assert check["phase"] == ("need_view" if obscure else "inspect_view")
         assert set(check["images"]).issubset(payload["evidence_delivery"]["attached_image_ids"])
+
+
+def test_minimal_native_keeps_manual_and_frozen_tools(run, scene_and_table):  # noqa: F811
+    _, table = scene_and_table
+    table.task = "general_pickup"
+    result, asked, _, _ = run([
+        [fakes.python_call("""
+o = robot.measure("red block")
+assert hasattr(robot, "reobserve") and not hasattr(robot, "task_geometry")
+assert not hasattr(robot.agp(o), "grip_section")
+assert o.guidance is None
+""")],
+        [fakes.finish_call()],
+    ], profile="minimal_native", budget_s=480, request_timeout_s=90, paired_request_limit=32)
+    assert "# 3. The `robot` API" in asked[0][1][0]["content"]
+    assert "adaptive" not in result["research"] and result["step"] == 0

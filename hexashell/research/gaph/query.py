@@ -101,27 +101,137 @@ def _relation(t, base, operation, metric, result):
     return result
 
 
-def _preview(driver, arm, xyz, yaw, pre_z):
-    """Solve an approach and a descent from its predicted joint configuration, without stepping."""
+TRIAL_M = .030
+CLEARANCE_PROBE_M = .100
+PREGRASP_CLEARANCES_M = (.090, .060, .040)
+
+
+def _vertical_reach(chain):
+    """Conservative sphere for vertical grasp points, ignoring all joint limits.
+
+    Enclose a virtual point behind the flange, cancelling the last link's axial
+    translation. At each revolute joint the parallel component of its centre is
+    fixed. Only the perpendicular part increases the enclosing radius. Translate
+    the sphere back along the requested vertical and include native IK tolerances.
+    Rotation around the vertical (including a jaw flip) leaves this bound unchanged.
+    """
+    last = chain.joints[-1].origin
+    back = float(last[:3, 0] @ last[:3, 3])
+    center = np.array([-back, 0., 0.])
+    radius = 0.
+    for joint in reversed(chain.joints):
+        fixed = joint.axis * (joint.axis @ center)
+        radius += math.dist(center, fixed)
+        center = joint.origin[:3, 3] + joint.origin[:3, :3] @ fixed
+    center = chain.base[:3, 3] + chain.base[:3, :3] @ center
+    offset = chain.rig.grasp_reach + back
+    center[2] -= offset
+    return center, radius + ik.POS_TOL + abs(offset) * ik.ROT_TOL
+
+
+def _tilt_preview(driver, arm, start, point, angles):
+    """Check small pitch changes at the same XY. This never authorizes tilting a load."""
+    pitch, yaw, roll = angles
+    if pitch < 85 or abs(roll) > 5:
+        return None
+    chain = driver.chains[arm]
+    for angle in (80., 70.):
+        target = homogeneous(rotation_of(angle, yaw, roll), point)
+        (_, _, _, sol), _ = driver._solve(arm, target, start, flip=False)
+        if sol.reached and sol.clear:
+            path, _ = ik.line_path(chain, start, sol.q, chain.grasp_pose(sol.q), driver.speed)
+            if path is not None:
+                return dict(arm=arm, xyz=list(point), pitch=angle, yaw=yaw, roll=roll, path="line", gentle=True)
+    return None
+
+
+def _preview(driver, arm, xyz, yaw, pre_z, lift_m, *, resume_contact=False):
+    """Follow each predicted end configuration, or start a verified descent at measured joints."""
     chain = driver.chains[arm]
     q = driver.now.arms[arm].joints.copy()
+    center, radius = _vertical_reach(chain)
     preview = {}
     plan = {}
-    for name, z in (("pregrasp", pre_z), ("contact", xyz[2])):
+    legs = [("pregrasp", pre_z), ("contact", xyz[2]), ("trial_lift", xyz[2] + min(TRIAL_M, lift_m))]
+    if resume_contact:
+        # Keep the checked waypoint for provenance. Do not solve or simulate it again.
+        legs.pop(0)
+        preview["pregrasp_steps"] = 0
+        plan["pregrasp"] = {"arm": arm, "xyz": [*xyz[:2], pre_z], "yaw": yaw, "pitch": 90.,
+                            "roll": 0., "path": "line", "grip": "open"}
+    if lift_m > TRIAL_M:
+        legs.append(("lift", xyz[2] + lift_m))
+    for name, z in legs:
         point = [*xyz[:2], z]
-        target = homogeneous(rotation_of(90., yaw, 0.), point)
-        (_, flip, _, sol), _ = driver._solve(arm, target, q, flip=name == "pregrasp")
-        if not sol.reached or not sol.clear:
-            return None, name + "_ik"
+        path, reason = None, name + "_ik"
+        if math.dist(point, center) <= radius:
+            target = homogeneous(rotation_of(90., yaw, 0.), point)
+            (_, flip, _, sol), _ = driver._solve(arm, target, q, flip=name == "pregrasp")
+            if sol.reached and sol.clear:
+                path, _ = ik.line_path(chain, q, sol.q, chain.grasp_pose(sol.q), driver.speed)
+                reason = name + "_path"
+        if path is None:
+            if name == "lift":
+                # Keep the vertical result separate. A different wrist pitch can
+                # change the object's orientation and must be checked after the trial.
+                if math.dist(point, center) <= radius:
+                    tilt = _tilt_preview(driver, arm, q, point, (90., yaw, 0.))
+                    if tilt:
+                        plan["tilt_preview"] = tilt
+                return dict(plan, preview=preview, lift=None, lift_status="trial_only", lift_reason=reason), None
+            return None, reason
         if flip:
             yaw = wrap_deg(yaw + 180.)
-        path, _ = ik.line_path(chain, q, sol.q, chain.grasp_pose(sol.q), driver.speed)
-        if path is None:
-            return None, name + "_path"
-        preview[name + "_steps"] = len(ik.actions_for(path, driver.speed, empty=True)) + 2
-        plan[name] = dict(arm=arm, xyz=point, yaw=yaw, pitch=90., roll=0., grip="open", path="line")
-        q = sol.q
-    return dict(plan, preview=preview), None
+        empty = name in ("pregrasp", "contact")
+        preview[name + "_steps"] = len(ik.actions_for(path, driver.speed, empty=empty)) + 2
+        plan[name] = dict(arm=arm, xyz=point, yaw=yaw, pitch=90., roll=0., path="line")
+        if empty:
+            plan[name]["grip"] = "open"
+        q = path.waypoints[-1]
+        if name == "contact":
+            delta = chain.grasp_pose(q)[:2, 3] - xyz[:2]
+            angle = math.radians(yaw)
+            preview["closing_offset_m"] = abs(float(delta @ [math.cos(angle), math.sin(angle)]))
+    if lift_m <= TRIAL_M:
+        plan["lift"] = dict(plan["trial_lift"], xyz=point.copy())
+        preview["lift_steps"] = 0
+    return dict(plan, preview=preview, lift_status="full", lift_reason=None), None
+
+
+def held_lift(driver, arm, state, close, rise):
+    """Prefer a fixed wrist from a measured trial lift. Report any tilt separately."""
+    achieved = state.at[2] - close[2]
+    result = dict(jaw_rise_m=round(achieved, 5), requested_rise_m=rise,
+                  scope="Jaw motion only. Check identity, grip and obstacle clearance.")
+    if state.holding is not True or achieved < .01:
+        return dict(result, status="verify_hold")
+    if achieved >= rise:
+        return dict(result, status="verify_displacement")
+    chain = driver.chains[arm]
+    start = driver.now.arms[arm].joints.copy()
+    xy = np.array(state.at[:2])
+    inward = chain.base[:2, 3] - xy
+    distance = float(np.linalg.norm(inward))
+    # A small translation towards the base can restore vertical reach.
+    for shift in (0., .02, .04):
+        if shift and shift >= distance:
+            break
+        position = xy + inward * (shift / distance) if shift else xy
+        point = [*position.tolist(), close[2] + rise]
+        target = homogeneous(rotation_of(*state.angles), point)
+        (_, _, _, sol), _ = driver._solve(arm, target, start, flip=False)
+        if not sol.reached or not sol.clear:
+            continue
+        path, _ = ik.line_path(chain, start, sol.q, chain.grasp_pose(sol.q), driver.speed)
+        if path is not None:
+            pitch, yaw, roll = state.angles
+            return dict(result, status="preview", inward_m=shift,
+                        suggestion=dict(arm=arm, xyz=point, pitch=pitch, yaw=yaw, roll=roll,
+                                        path="line", gentle=True))
+    tilt = _tilt_preview(driver, arm, start, [*xy.tolist(), close[2] + rise], state.angles)
+    if tilt:
+        result["tilt_preview"] = tilt
+    return dict(result, status="no_fixed_wrist_path")
 
 
 def _repeated(history, xyz, yaw):
@@ -130,7 +240,7 @@ def _repeated(history, xyz, yaw):
                for attempt in history)
 
 
-def _sections(workspace, t, geometry, history, rejected):
+def _sections(workspace, t, geometry, rejected):
     x, y, _, z, yaw = geometry
     for angle in (yaw, yaw + 90, yaw - 45, yaw + 45):
         a = math.radians(angle)
@@ -148,74 +258,145 @@ def _sections(workspace, t, geometry, history, rejected):
                 rejected["insufficient_opening"] += 1
                 continue
             yield dict(xyz=center, yaw=angle, projected_width_m=section["projected_width_m"],
-                       min_side_margin_m=margin, center_offset_m=math.dist(center[:2], (x, y)),
-                       previous_failures=_repeated(history, center, angle))
+                       min_side_margin_m=margin, center_offset_m=math.dist(center[:2], (x, y)))
 
 
-def _grasp(gaph, t, arm, limit, result):
-    result.update(candidates=[], note="Projected sections and two straight IK paths only. Check identity, "
-                  "obstacles and actual arrival. Both legs command open. Recheck after movement.")
+def _contact_check(workspace, target, attempt):
+    """Check the last empty close against fresh masks without claiming causality."""
+    point, yaw = attempt["xyz"], attempt["yaw"]
+    error = _error(target)
+    check = dict(step=attempt.get("step"), yaw=yaw, z_m=point[2],
+                 scope="Prior pose against current geometry only. Recheck identity and displacement.")
+    if not target.top - target.size[2] - error <= point[2] <= target.top + error:
+        return dict(check, inspect="height")
+    section = workspace.grip_section(point, yaw)
+    if section["status"] != "estimated":
+        return dict(check, inspect="position_or_visibility", reason=section["reason"])
+    check.update(min_side_margin_m=section["min_side_margin_m"],
+                 midpoint_offset_m=math.dist(section["centered_xyz"], point))
+    if section["opening_margin_m"] / 2 <= error:
+        return dict(check, inspect="jaw_axis_or_width")
+    if section["min_side_margin_m"] <= error:
+        return dict(check, inspect="centering")
+    return dict(check, inspect="inconclusive")
+
+
+def _grasp_fields(result, lift_m, *, resume_contact=False):
+    approach = ("Already at the revised pregrasp. Preview contact from the current pose with grip open. "
+                if resume_contact else "Approach and contact command open. ")
+    result.update(candidates=[], arms_checked=[],
+                  lift_source="clearance_probe" if lift_m is None else "requested",
+                  lift_m=CLEARANCE_PROBE_M if lift_m is None else lift_m,
+                  note="Projected sections and straight IK only. A clearance probe is not a task requirement. "
+                  "Check identity, obstacles and actual arrival. " + approach +
+                  "Close separately. If holding, trial_lift and lift are absolute targets from contact. "
+                  "Verify actual object motion.")
+
+
+def _grasp(gaph, t, arm, limit, result, lift_m):
+    _grasp_fields(result, lift_m)
     if not _complete(t) or (t.grip_yaw is None and not t.round):
         return dict(result, reason="incomplete_geometry")
+    result.update(box_width_m=t.size[1], open_gap_m=gaph.host.rig.gripper.open_gap_m)
     driver = gaph.host.driver
-    arm = arm or ("left" if t.center[0] < 0 else "right")
-    result["arm"] = arm
-    if (t.on or "").startswith("held by") or driver.holding(arm) is not False:
+    preferred = arm or ("left" if t.center[0] < 0 else "right")
+    arms = [preferred] if arm else [preferred, *[side for side in gaph.host.rig.arms if side != preferred]]
+    arms = [side for side in arms if driver.holding(side) is False]
+    result["arm"] = arms[0] if arms else preferred
+    if (t.on or "").startswith("held by") or not arms:
         return dict(result, status="no_candidate", reason="target_held_or_arm_not_empty")
     # A round object's native yaw is missing because all directions are equivalent.
     geometry = gaph._geometry(replace(t, grip_yaw=0.) if t.round else t)
     if geometry is None or geometry[3] >= t.top:
+        if geometry is not None:
+            result.update(contact_floor_m=geometry[3], estimated_top_m=t.top)
         return dict(result, reason="no_vertical_contact_below_top")
     try:
         data = gaph._workspace(t, geometry)
         workspace = GeometryWorkspace(**data, check_current=lambda: None)
     except (KeyError, ValueError):
         return dict(result, reason="missing_registered_masks")
-    if t.warning:
-        return dict(result, reason="review_measurement_warning", warning=t.warning)
     if len(workspace.cameras) < 2 or len(workspace.cameras) != len(t.masks) or _error(t) is None:
         return dict(result, reason="need_multiview_geometry")
-    history = gaph.failure_history(t.id, arm) if gaph.failure_history else []
+    if t.warning:
+        section = workspace.grip_section(geometry[:2] + (geometry[3],), geometry[4])
+        result["section"] = {key: section.get(key) for key in
+                             ("status", "reason", "projected_width_m", "min_side_margin_m")}
+        return dict(result, reason="review_measurement_warning", warning=t.warning)
     rejected = Counter()
-    sections = list(_sections(workspace, t, geometry, history, rejected))
+    sections = []
+    for item in _sections(workspace, t, geometry, rejected):
+        if item["min_side_margin_m"] <= _error(t):
+            rejected["margin_below_uncertainty"] += 1
+        else:
+            sections.append(item)
 
     def rank(item):
         return (item["previous_failures"], item["center_offset_m"] - item["min_side_margin_m"])
 
-    for item in sorted(sections, key=rank):
-        if item["min_side_margin_m"] <= _error(t):
-            rejected["margin_below_uncertainty"] += 1
-            continue
-        plan, reason = _preview(driver, arm, item.pop("xyz"), item.pop("yaw"), geometry[2])
-        if not plan:
-            rejected[reason] += 1
-            continue
-        result["candidates"].append(dict(item, **plan))
-        if len(result["candidates"]) == limit:
+    # Six sections per measurement, at most three approach heights and two empty arms.
+    # Retry lower only for an approach/descent problem, never to relax the contact checks.
+    full, partial = [], []
+    for side in arms:
+        history = gaph.failure_history(t.id, side) if gaph.failure_history else []
+        if history and "last_contact_check" not in result:
+            result["last_contact_check"] = dict(_contact_check(workspace, t, history[-1]), arm=side)
+        if not sections:
             break
+        result["arms_checked"].append(side)
+        ranked = [dict(item, previous_failures=_repeated(history, item["xyz"], item["yaw"])) for item in sections]
+        for item in sorted(ranked, key=rank):
+            xyz, yaw = item.pop("xyz"), item.pop("yaw")
+            for clearance in PREGRASP_CLEARANCES_M:
+                plan, reason = _preview(driver, side, xyz, yaw, t.top + clearance, result["lift_m"])
+                if plan:
+                    item["min_side_margin_m"] -= plan["preview"]["closing_offset_m"]
+                    if item["min_side_margin_m"] <= _error(t):
+                        rejected["margin_below_uncertainty"] += 1
+                    elif plan["lift_status"] == "full":
+                        full.append(dict(item, **plan))
+                    else:
+                        rejected[plan["lift_reason"]] += 1
+                        partial.append(dict(item, **plan))
+                    break
+                rejected[reason] += 1
+                if reason.startswith("trial_lift"):
+                    break
+            if len(full) == limit:
+                break
+        if full:
+            break
+    result["candidates"] = (full + partial)[:limit]
     result["rejections"] = dict(rejected)
     if result["candidates"]:
+        result["arm"] = result["candidates"][0]["contact"]["arm"]
         return dict(result, status="estimated")
     if not sections and rejected.get("insufficient_opening") == sum(rejected.values()) > 0:
         return dict(result, status="no_candidate", reason="probed_sections_exceed_opening")
+    if rejected["trial_lift_ik"] or rejected["trial_lift_path"]:
+        return dict(result, status="no_candidate", reason="trial_lift_unreachable")
     if sections and not rejected["margin_below_uncertainty"]:
-        return dict(result, status="no_candidate", reason="ik_or_path_failed_try_another_arm")
+        return dict(result, status="no_candidate", reason="ik_or_path_failed_try_another_arm" if arm
+                    else "ik_or_path_failed")
     return dict(result, reason="uncertain_or_unsuitable_section")
 
 
-def task_geometry(gaph, t, *, operation="grasp", reference=None, arm=None, metric="height", limit=3):
+def task_geometry(gaph, t, *, operation="grasp", reference=None, arm=None, metric="height", limit=3, lift_m=None):
     if type(limit) is not int or not 1 <= limit <= 6:
         raise ValueError("limit must be an integer from 1 to 6")
     if arm is not None and (not isinstance(arm, str) or arm not in gaph.host.rig.arms):
         raise ValueError("arm must be left or right")
     if not isinstance(operation, str) or operation not in ("grasp", "stack", "place", "align", "compare_size"):
         raise ValueError("operation must be grasp, stack, place, align or compare_size")
+    if lift_m is not None and (operation != "grasp" or type(lift_m) not in (int, float)
+                              or not 0 < lift_m <= np.finfo(float).max):
+        raise ValueError("lift_m must be a finite positive total rise in metres for a grasp")
     result = dict(operation=operation, instance_id=t.id, step=t.step, seq=t.seq,
                   uncertainty_m=_error(t), status="needs_observation")
     if operation == "grasp":
         if reference is not None:
             raise ValueError("grasp takes only the target")
-        return _grasp(gaph, t, arm, limit, result)
+        return _grasp(gaph, t, arm, limit, result, lift_m)
     if reference is None:
         raise ValueError("provide a second measured Thing as reference")
     base = gaph._current(reference)

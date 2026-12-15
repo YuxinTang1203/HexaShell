@@ -3,25 +3,114 @@
 
 def extend(base, modules):
     mixins = [AdaptiveMixin] if "adaptive" in modules else []
+    if "adaptive" in modules and "openvl" in modules:
+        mixins.append(MemoryMixin)
+        if "gaph" in modules:
+            mixins.append(CarryMixin)
+    if modules & {"minimal", "adaptive"}:
+        mixins.append(WristViewMixin)
     if "openvl" in modules:
         from .openvl.proxy import OpenVLMixin
         mixins.append(OpenVLMixin)
     if "gaph" in modules:
-        from .gaph.proxy import GaphMixin
-        mixins.append(GaphMixin)
+        from .gaph.proxy import GaphMixin, MinimalGaphMixin
+        mixins.append(MinimalGaphMixin if "minimal" in modules else GaphMixin)
     return type("Robot", (*mixins, base), {"__doc__": base.__doc__}) if mixins else base
+
+
+def _id(target):
+    from ..robot.results import Thing
+    if isinstance(target, Thing):
+        if not target.found:
+            raise ValueError("Measure this instance in the current view first")
+        return target.id
+    return target
+
+
+class WristViewMixin:
+    def reobserve(self, target):
+        """Move to the current native wrist suggestion and remeasure on arrival."""
+
+        identity = _id(target)
+        pose = self._call("wrist_view_pose", (identity,), {})
+        native = not hasattr(self, "remeasure")
+        if native:
+            thing = next(o for o in self.things if o.id == identity)
+        move = self.goto(**pose)
+        measurement = None
+        if move.ok:
+            measurement = self.measure(thing) if native else self.remeasure(identity)
+        return dict(move=move, measurement=measurement)
 
 
 class AdaptiveMixin:
     """Object references are Scene IDs. Focus records intent only."""
 
-    def focus(self, target=None, *, reference=None, operation="grasp", arm=None):
+    def operation(self, arm=None):
+        """Read current intent, next preview and recovery. No motion or observation."""
+        return self._call("adaptive_operation", (arm,), {})
+
+    def check_recovery(self, arm=None, *, expected=None):
+        """Check a current recovery via native measurements, a raw look or one dry run.
+
+        Pass next["check"] as expected to reject a stale request. Never move or change focus.
+        """
+        check = self._call("adaptive_recovery_check", (arm,), {"expected": expected})
+        if not check:
+            return {"check": None, "operation": self.operation(arm)}
+        result = {"check": check}
+        side = check["arm"]
+        if check["kind"] == "preview":
+            params = dict(check["preview"], dry_run=True)
+            result["preview"] = self.goto(**params)
+        elif check["kind"] == "measure":
+            observed = []
+            for identity in check["targets"]:
+                if hasattr(self, "remeasure"):
+                    obj = self.remeasure(identity)
+                else:
+                    prior = next((o for o in self.things if o.id == identity), None)
+                    if prior is None:
+                        break
+                    obj = self.measure(prior)
+                observed.append(obj)
+                if not obj.found:
+                    break
+            result["measurements"] = observed
+            if not observed or not observed[-1].found:
+                self.look()
+        else:
+            self.look()
+        result["operation"] = self.operation(side)
+        if side:
+            result["status"] = self.action_status(side)
+        return result
+
+    def confirm_action(self, arm, action, *, evidence=None, emergency=False):
+        """After visual inspection, acknowledge one transport or release. No motion."""
+        return self._call("adaptive_confirm", (arm,), dict(action=action, evidence=evidence, emergency=emergency))
+
+    def action_status(self, arm):
+        """Read actual arrival and evidence of an effect. No movement or new image."""
+        return self._call("adaptive_status", (arm,), {})
+
+    def focus(self, target=None, *, reference=None, operation="grasp", arm=None, lift_m=None):
         """Bind future attempts to a measured Thing. Call without arguments to clear."""
-        from .gaph.proxy import _id
         return self._call("adaptive_focus", (_id(target),),
-                          dict(reference=_id(reference), operation=operation, arm=arm))
+                          dict(reference=_id(reference), operation=operation, arm=arm, lift_m=lift_m))
+
+
+class CarryMixin:
+    def carry_preview(self, arm, center_xyz=None, *, yaw=None, instance_id=None):
+        """Preview a gripper pose for the desired world object center. No motion or release."""
+        return self._call("adaptive_carry", (arm,), dict(center_xyz=center_xyz, yaw=yaw, instance_id=_id(instance_id)))
+
+
+class MemoryMixin:
+    def held_pose(self, arm=None):
+        """Read hand-relative tracking. A prediction is not an observed effect."""
+        return self._call("adaptive_held_pose", (arm,), {})
 
     def object_memory(self, target=None):
         """Read one object's history or a summary of tracked objects."""
-        from .gaph.proxy import _id
         return self._call("adaptive_memory", (_id(target),), {})

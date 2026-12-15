@@ -543,6 +543,21 @@ def test_close_that_stays_open_is_not_holding():
     assert held.holding is True and "note" not in str(held), str(held)
 
 
+@pytest.mark.parametrize("cap", [.4, 1.])
+def test_move_release_report_needs_previous_hold_and_wider_fingers(cap):
+    arms = _Arms()
+    driver = arms.driver()
+    start = driver.goto("left", (-.25, -.15, TABLE_Z + .03), pitch=90, yaw=0, roll=0, grip="open")
+    assert start.ok and not start.release_report
+    arms.grip_floor = .4
+    assert driver.gripper("left", "close").holding is True
+    arms.grip_cap = cap
+    assert not driver.goto("left", by=(0., 0., .05), grip="open", dry_run=True).release_report
+    move = driver.goto("left", by=(0., 0., .05), grip="open")
+    assert move.release_report is (cap == 1.)
+    assert bool(move.halt) is (cap == .4)
+
+
 def test_drop_on_the_way_is_noted():
     """R0's Move and Home lines said nothing when what the gripper held slipped out on the way."""
     arms = _Arms()
