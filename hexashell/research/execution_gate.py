@@ -277,16 +277,17 @@ class ExecutionGate:
             ):
                 continue
             self._note("refused", key, tool=name, action=action)
-            raise CallFailed(
+            failure = CallFailed(
                 "RobotError",
                 f"{arm} {action} refused before motion ({key['reason']}). "
                 "Keep the grip. A dry run or short vertical probe is allowed. "
                 f"Inspect robot.check_recovery({arm!r}) or robot.look() in the next turn. "
                 f"After checking, use robot.confirm_action({arm!r}, {action!r}, "
                 f"evidence=robot.action_status({arm!r})['gate']['evidence']). "
-                "Release separately with gripper. Only for emergency in-place release use "
-                f"robot.confirm_action({arm!r}, 'release', emergency=True).",
+                "Release separately with gripper. Recheck after any motion.",
             )
+            failure.execution_check = dict(arm=arm, action=action, reason=key["reason"])
+            raise failure
         for arm in consume:
             key, action, emergency = self.grants.pop(arm)
             self.evidence.pop(arm, None)

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..geometry import angle_between, homogeneous, invert, rot_z
-from ..motion.driver import REACH_DEG, REACH_M, MotionError
+from ..motion.driver import HELD_SHIFT_M, REACH_DEG, REACH_M, MotionError
 from ..motion.pose import angles_of, rotation_of
 from ..vision.scene import _box_gap
 from .openvl.association import _held_measurement
@@ -30,6 +30,14 @@ class _Fit:
     error: float
     held_by: str | None
     occluded: bool
+    supported: bool
+
+
+@dataclass
+class _Probe:
+    fit: _Fit
+    hand: np.ndarray
+    gap: float
 
 
 @dataclass
@@ -44,6 +52,8 @@ class _Hold:
     suspect: bool = False
     height: float | None = None
     up_hand: np.ndarray | None = None
+    probe: _Probe | None = None
+    fragment_seq: int | None = None
 
 
 def _axis_delta(new, old):
@@ -86,8 +96,25 @@ def _fit(host, thing, row):
     yaw = thing.grip_yaw
     if thing.round or yaw is None or not math.isfinite(yaw) or thing.size[0] - thing.size[1] <= 2 * error:
         yaw = None
+    support = thing.on or ""
     return _Fit(source, thing.step, thing.seq, tuple(thing.center_xyz), tuple(thing.size), yaw,
-                error, held_by, bool(thing.warning))
+                error, held_by, bool(thing.warning), support == "table" or support.startswith("Thing#"))
+
+
+def _fragment(previous, fit, expected):
+    """A small visible patch inside the predicted solid is not a second whole-object centre."""
+    allowance = previous.error + fit.error
+    delta = np.subtract(previous.size, fit.size)
+    # Each extent has two uncertain faces. Require substantial loss in two
+    # axes, no expansion and no independently located supporting surface.
+    if (fit.supported or np.min(delta) < -2 * allowance
+            or np.count_nonzero(delta > np.maximum(2 * allowance, np.array(previous.size) / 2)) < 2):
+        return False
+    # Box X is the short axis. Without a reliable yaw use the inscribed square.
+    offset = np.abs(expected[:3, :3].T @ (fit.center - expected[:3, 3]))
+    length, width, height = previous.size
+    half = np.array([width, length if previous.yaw is not None else width, height]) / 2
+    return bool(np.all(offset <= half + allowance))
 
 
 class HeldPose:
@@ -101,6 +128,14 @@ class HeldPose:
 
     def _gap(self, arm):
         return self.host.rig.gripper.gap(self.host.driver.now.arms[arm].gripper, True)
+
+    def _uncertainty(self, arm, hold):
+        measured = (hold.fit.held_by == arm and hold.fit.seq == self.host.snap.seq
+                    and hold.reason == "multiview")
+        error = hold.error + abs(self._gap(arm) - hold.aperture) / 2
+        if not measured:
+            error += np.linalg.norm(hold.relative[:3, 3]) * math.sin(math.radians(REACH_DEG))
+        return measured, error
 
     def _anchor(self, arm, hold, fit):
         hand = self.host.driver.grasp_pose(arm)
@@ -116,6 +151,7 @@ class HeldPose:
         hold.error = fit.error * (2 if fit.occluded else 1)
         hold.reason = "occluded_fit" if fit.occluded else ("multiview" if fit.held_by else "close_estimate")
         hold.suspect = False
+        hold.probe, hold.fragment_seq = None, None
 
     def revoke(self, arm, reason):
         self._holds.pop(arm, None)
@@ -164,8 +200,12 @@ class HeldPose:
             return self._holds.get(arm)
         if hold.fit:
             gap_change = abs(self._gap(arm) - hold.aperture)
-            if gap_change > max(.005, 2 * hold.fit.error):
+            if not hold.suspect and gap_change > max(.005, 2 * hold.fit.error):
                 hold.reason, hold.suspect = "aperture_changed", True
+            if not hold.suspect and self._uncertainty(arm, hold)[1] > min(.015, hold.fit.size[1] / 2):
+                hold.reason, hold.suspect = "uncertain_center", True
+            if hold.probe and abs(self._gap(arm) - hold.probe.gap) > HELD_SHIFT_M:
+                hold.probe = None
         return hold
 
     def after(self, record, outcomes, links, *, follow=None):
@@ -186,9 +226,11 @@ class HeldPose:
             if (vote.get("seq") == self.host.snap.seq and vote.get("instance_id") == hold.identity
                     and vote.get("status") == "inconsistent"):
                 hold.reason, hold.suspect = "visual_motion_conflict", True
+                hold.probe = None
             other = any(a != arm and h.identity == hold.identity for a, h in self._holds.items())
             if other:
                 hold.reason, hold.suspect = "other_arm_carry", True
+                hold.probe = None
         if outcomes or self._holds:
             self.log({"kind": "held_pose", "step": self.host.snap.step, "arms": self.view()})
 
@@ -207,18 +249,29 @@ class HeldPose:
             self.log({"kind": "held_pose_observation", **self.view(arm)})
 
     def _compare(self, arm, hold, fit):
+        hold.fragment_seq = None
         if not fit:
+            hold.probe = None
             if hold.fit and not hold.suspect:
                 hold.reason = "weak_observation"
                 hold.error = max(hold.error, 2 * hold.fit.error)
             return
         if fit.held_by and fit.held_by != arm:
             hold.reason, hold.suspect = "other_arm_carry", True
+            hold.probe = None
             return
         if hold.fit:
             expected = self.host.driver.grasp_pose(arm) @ hold.relative
             residual = math.dist(fit.center, expected[:3, 3])
             resolution = hold.fit.error + fit.error
+            if hold.suspect:
+                self._recover(arm, hold, fit)
+                return
+            picked = self.host.driver.held_thing.get(arm)
+            if (picked and picked[0] == hold.identity and _fragment(hold.fit, fit, expected)):
+                hold.reason, hold.fragment_seq = "partial_fit", fit.seq
+                hold.error = max(hold.error, resolution)
+                return
             if residual > max(REACH_M, resolution):
                 hold.reason, hold.suspect = "center_conflict", True
                 return
@@ -235,6 +288,63 @@ class HeldPose:
         if fit.held_by == arm and not hold.suspect and hold.token:
             self._anchor(arm, hold, fit)
 
+    def check_lift(self, arm, check):
+        """Do not compare a partial-mask centroid with the initial whole-object centre."""
+        hold = self._sync(arm)
+        if hold and not hold.suspect and hold.fragment_seq == self.host.snap.seq:
+            return dict(check, status="unknown", reason="partial_fit")
+        return check
+
+    def _recover(self, arm, hold, fit):
+        """Re-anchor only after two independent, consistent in-hand fits across a real probe."""
+        driver = self.host.driver
+        carried = self.host.scene.carried
+        picked = driver.held_thing.get(arm)
+        previous, hold.probe = hold.probe, None
+        # The Scene always warns about finger occlusion in a hand. _fit has
+        # already rejected every extra warning and checked both registered masks.
+        if (fit.held_by != arm or not hold.token or not picked or picked[0] != hold.identity
+                or set(carried.get(arm, {})) != {hold.identity}
+                or any(hold.identity in ids for a, ids in carried.items() if a != arm)
+                or any(a != arm and h.identity == hold.identity for a, h in self._holds.items())
+                or hold.reason == "other_arm_carry"):
+            return
+        hand = driver.grasp_pose(arm)
+        if hand[2, :3] @ hold.up_hand < math.cos(math.radians(REACH_DEG)):
+            return
+        # Reject parts, nested objects and poor fits instead of replacing the
+        # original object with whichever centre moved along with the hand.
+        if (any(min(a, b) < .8 * max(a, b) for a, b in zip(hold.fit.size, fit.size))
+                or 2 * fit.error > min(REACH_M, fit.size[1] / 2)):
+            return
+        probe = _Probe(fit, hand.copy(), self._gap(arm))
+        if not previous:
+            hold.probe = probe
+            return
+        before = previous.fit
+        tolerance = max(HELD_SHIFT_M, before.error + fit.error)
+        travel = math.dist(hand[:3, 3], previous.hand[:3, 3])
+        if (fit.seq <= before.seq or fit.step <= before.step or fit.measurement == before.measurement
+                or travel <= max(REACH_M, 2 * tolerance)):
+            hold.probe = previous
+            return
+        transform = hand @ invert(previous.hand)
+        predicted = transform @ homogeneous(rot_z(math.radians(before.yaw or 0.)), before.center)
+        discrepancy = math.dist(fit.center, predicted[:3, 3])
+        if (discrepancy > tolerance or math.dist(fit.center, before.center) <= tolerance
+                or abs(previous.gap - probe.gap) > HELD_SHIFT_M):
+            return
+        if fit.yaw is not None:
+            if before.yaw is None:
+                return
+            turn = math.radians(_axis_delta(fit.yaw, _axis(predicted)))
+            if abs(math.sin(turn)) * fit.size[0] / 2 > tolerance:
+                return
+        self._anchor(arm, hold, fit)
+        hold.height = None  # Sliding or turning may have changed the upright fit.
+        hold.error = max(hold.error, discrepancy, tolerance)
+        hold.reason = "tracked_multiview"
+
     def view(self, arm=None):
         if arm is None:
             return {a: view for a in self.host.rig.arms if (view := self.view(a))}
@@ -244,19 +354,15 @@ class HeldPose:
         row = {"arm": arm, "instance_id": hold.identity, "reason": hold.reason,
                "status": "unknown", "risk": "unknown", "step": self.host.snap.step}
         if hold.suspect:
-            return dict(row, status="suspect", risk="high")
+            return dict(row, status="suspect", risk="high",
+                        recheck="probe_then_remeasure" if hold.probe else "remeasure_in_hand")
         if not hold.fit:
             return row
         hand = self.host.driver.grasp_pose(arm)
         now = hand @ hold.relative
         fit = hold.fit
-        measured = fit.held_by == arm and fit.seq == self.host.snap.seq and hold.reason == "multiview"
         # A heuristic uncertainty allowance, not a calibrated error bound.
-        error = hold.error + abs(self._gap(arm) - hold.aperture) / 2
-        if not measured:
-            error += np.linalg.norm(hold.relative[:3, 3]) * math.sin(math.radians(REACH_DEG))
-        if error > min(.015, fit.size[1] / 2):
-            return dict(row, status="suspect", risk="high", reason="uncertain_center")
+        measured, error = self._uncertainty(arm, hold)
         upright = hand[2, :3] @ hold.up_hand >= math.cos(math.radians(REACH_DEG))
         if upright and hold.height is not None:
             row["height_m"] = hold.height

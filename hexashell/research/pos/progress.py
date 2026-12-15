@@ -267,6 +267,7 @@ class ProgressLite(BeliefMemory):
                         "adaptive_confirm",
                         "adaptive_carry",
                         "adaptive_operation",
+                        "adaptive_approach",
                         "adaptive_recovery_check",
                         "adaptive_focus",
                         "to_world",
@@ -481,11 +482,15 @@ class ProgressLite(BeliefMemory):
                     failure = {"type": kind, "call": r.index, "detail": r.error or summary}
             elif r.error or r.summary.get("reached") is False:
                 kind = (
-                    "unreachable_or_path"
+                    "execution_check"
+                    if r.error and r.summary.get("execution_check")
+                    else "unreachable_or_path"
                     if r.kwargs.get("dry_run") or "NotExecuted" in str(r.error)
                     else "tool_error"
                 )
                 failure = {"type": kind, "call": r.index, "detail": r.error or r.summary}
+                if kind == "execution_check":
+                    failure["execution_check"] = r.summary["execution_check"].copy()
         if any(r.stateful for r in records):
             for row in self.goals.values():
                 if row.get("status") == "observed_complete":
@@ -511,6 +516,7 @@ class ProgressLite(BeliefMemory):
             "motion_shortfall": "Compare final pose to target; inspect the relevant tolerance/geometry and change the approach if necessary.",
             "empty_grasp": "The gripper reports holding=false. Reobserve the target and adjust alignment/height/orientation before another grasp; do not count transport or placement.",
             "dropped": "The gripper lost its load. Inspect the current scene before deciding what to recover.",
+            "execution_check": "No motion was dispatched. Check the affected arm and current evidence before transport or release.",
             "code_or_protocol": "Repair the specific code/schema error while keeping the existing target and unresolved obligations.",
             "tool_error": "Use the original tool error to choose a feasible next action.",
         }

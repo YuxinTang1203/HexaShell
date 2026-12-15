@@ -7,9 +7,8 @@ from hashlib import blake2b
 
 import numpy as np
 
-from ...geometry import angle_between, wrap_deg
-from ...motion.driver import REACH_DEG, REACH_M
-from ...motion.pose import finger_flip, rotation_of
+from ...geometry import wrap_deg
+from ...motion.driver import REACH_M
 from ...vision.hull import LEVEL
 from . import query
 from .workspace import GeometryWorkspace
@@ -42,7 +41,7 @@ def _observe(gaph, identity, arm):
             t.step is None or t.warning or not query._complete(t) or error is None or error > REACH_M
             or (t.on or "").startswith("held by") or set(t.views) != set(t.masks)
             or len(t.masks) < 2 or driver.holding(arm) is not False or driver.blocked[arm]
-            or (gaph.failure_history and gaph.failure_history(t.id, arm))
+            or driver.short[arm] is not None or (gaph.failure_history and gaph.failure_history(t.id, arm))
         ):
             return None
         geometry = gaph._geometry(replace(t, grip_yaw=0.) if t.round else t)
@@ -113,18 +112,6 @@ def _local_change(old, new, check):
     return delta
 
 
-def _aligned_yaw(driver, arm, xyz, yaw):
-    """Require actual position and wrist agreement. Respect the realized jaw flip."""
-    pose = driver.grasp_pose(arm)
-    if math.dist(pose[:3, 3], xyz) > REACH_M or driver.squeezing(arm):
-        return None
-    expected = rotation_of(90., yaw, 0.)
-    for angle, rotation in ((yaw, expected), (wrap_deg(yaw + 180.), finger_flip(expected))):
-        if angle_between(pose[:3, :3], rotation) <= math.radians(REACH_DEG):
-            return angle
-    return None
-
-
 def _update(driver, arm, old, new, workspace, best, delta, lift_m, at_pregrasp, check):
     # Carry only the local slice's offset and relative closing direction.
     # Its height, world centre and available opening come from this observation.
@@ -157,7 +144,7 @@ def _update(driver, arm, old, new, workspace, best, delta, lift_m, at_pregrasp, 
             return None
     clearance = best["pregrasp"]["xyz"][2] - old.top
     pre_z = new.top + clearance
-    aligned = _aligned_yaw(driver, arm, [*xyz[:2], pre_z], yaw) if at_pregrasp else None
+    aligned = query._aligned_yaw(driver, arm, [*xyz[:2], pre_z], yaw) if at_pregrasp else None
     resume = aligned is not None
     plan, reason = query._preview(driver, arm, xyz, aligned if resume else yaw, pre_z, lift_m,
                                   resume_contact=resume)
@@ -165,10 +152,12 @@ def _update(driver, arm, old, new, workspace, best, delta, lift_m, at_pregrasp, 
         check["reason"] = reason or (plan or {}).get("lift_reason") or "incomplete_preview"
         return None
     gap = new.gap
+    offset = plan["preview"]["closing_offset_m"]
     if resume:
         # A partially opened hand may already be at the waypoint.
-        gap = min(gap, driver.rig.gripper.gap(driver.now.arms[arm].gripper, False))
-    margin = (gap - section["projected_width_m"]) / 2 - plan["preview"]["closing_offset_m"]
+        gap = query._open_gap(driver, arm)
+        offset = max(offset, math.dist(driver.grasp_pose(arm)[:2, 3], xyz[:2]))
+    margin = (gap - section["projected_width_m"]) / 2 - offset
     check["available_margin_m"] = margin
     if margin <= required:
         check["reason"] = "insufficient_realized_margin"
@@ -232,6 +221,10 @@ class IncrementalGrasp:
         if not observed:
             return self._fallback(gaph, target_id, reason="ineligible_observation_or_arm")
         new, workspace = observed
+        # A measured hover may predate the plan. In the same physical state,
+        # another image of it has no intervening pregrasp receipt to supply.
+        if resumed and old.step == new.step and old.joints == new.joints:
+            at_pregrasp = True
         if new == old and at_pregrasp == resumed:
             check = {"basis": "exact"}
             plan, mode, resume = deepcopy(best), "reuse", resumed

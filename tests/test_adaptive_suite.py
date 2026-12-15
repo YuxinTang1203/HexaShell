@@ -83,3 +83,32 @@ def test_ablation_rejects_changed_model(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="Recorded configuration changed"):
         suite.run(rows, dest)
     assert len(json.loads((dest / "summary.json").read_text())["runs"]) == 1
+
+
+def test_default_plan_uses_native_and_minimal_gaph(monkeypatch, capsys):
+    import sys
+
+    monkeypatch.setattr(sys, "argv", ["adaptive_suite", "t", "--layouts", "7"])
+    suite.main()
+    rows = json.loads(capsys.readouterr().out)
+    assert [row["profile"] for row in rows] == ["off", "minimal_native"]
+
+
+@pytest.mark.parametrize("override", [None, "off", "adaptive", "full", "minimal"])
+def test_default_research_launcher_retains_explicit_profile(tmp_path, override):
+    import os
+    import shutil
+    import subprocess
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy(suite.ROOT / "scripts/run_research.sh", scripts)
+    (scripts / "run_one.sh").write_text('echo "$HEXASHELL_RESEARCH"')
+    env = os.environ.copy()
+    env.pop("HEXASHELL_RESEARCH", None)
+    if override:
+        env["HEXASHELL_RESEARCH"] = override
+    actual = subprocess.check_output(
+        ["bash", "scripts/run_research.sh", "t", "0", "7", "0"], env=env, cwd=tmp_path, text=True
+    )
+    assert actual.strip() == (override or "minimal_native")

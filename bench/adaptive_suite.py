@@ -13,6 +13,7 @@ from uuid import uuid4
 from .replay_adaptive import ABLATIONS, analyze, episode_digest
 
 PROFILES = ("off", "pos", "openvl", "gaph", "pos,openvl", "pos,gaph", "openvl,gaph", "full", "adaptive")
+DEFAULT_PROFILES = ("off", "minimal_native")
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -94,7 +95,8 @@ def main():
     parser.add_argument("--gpu", type=int, default=0)
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument("--profiles", choices=(*PROFILES, *ABLATIONS[1:], "minimal", "minimal_native"),
-                          nargs="+", default=PROFILES)
+                          nargs="+", default=DEFAULT_PROFILES,
+                          help="Default: native off and PoS + OpenVL + minimal GAPH (minimal_native)")
     profiles.add_argument("--ablation", dest="profiles", action="store_const", const=ABLATIONS,
                           help="Run adaptive with each of PoS, OpenVL and GAPH removed in turn")
     parser.add_argument("--limit", type=int, default=100)

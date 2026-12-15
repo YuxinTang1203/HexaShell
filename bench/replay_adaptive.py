@@ -31,7 +31,7 @@ def _check_ablation(mode, research, counts):
         "openvl": {"adaptive_follow", "adaptive_outcome", "adaptive_identity_revoked", "adaptive_reassociated",
                    "held_pose", "held_pose_observation", "held_pose_rebound", "adaptive_release_displacement",
                    "adaptive_carry_preview"},
-        "gaph": {"minimal_fast", "minimal_agp", "adaptive_geometry", "adaptive_held_lift", "adaptive_plan_check", "adaptive_plan_retired", "adaptive_carry_preview"},
+        "gaph": {"minimal_fast", "minimal_agp", "adaptive_geometry", "adaptive_held_lift", "adaptive_plan_check", "adaptive_plan_retired", "adaptive_carry_preview", "adaptive_approach"},
     }[disabled]
     leaked = sorted(k for k in counts if k.startswith(disabled + "_") or k in forbidden)
     if (leaked or disabled in research
@@ -174,6 +174,11 @@ def episode(folder):
             counts[kind] += 1
             if kind == "research_initialized" and selected != set(e["modules"]):
                 raise ValueError("research initialization disagrees with settings")
+            if "minimal" in selected:
+                if kind == "gaph_initialized" and e.get("options", {}).get("profile") != "minimal":
+                    raise ValueError("GAPH implementation disagrees with minimal profile")
+                if kind.startswith("adaptive_") or kind in ("gaph_query", "gaph_hint"):
+                    raise ValueError(f"Unexpected extended behavior in minimal profile: {kind}")
             if kind == "progress_feedback" and "adaptive" not in selected:
                 feedback.append(e)
             elif kind == "gripper" and e.get("steps", 0) > 0 and not (e.get("refused") or e.get("dry_run")):

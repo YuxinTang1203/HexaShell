@@ -225,3 +225,24 @@ def test_bimanual_explicit_per_arm_targeting_and_no_implicit_shared_target(track
     assert tracker.failures(1, "left")[0]["xyz"][0] == .1
     assert tracker.failures(2, "right")[0]["xyz"][0] == .25
     assert not tracker.failures(2, "left") and not tracker.failures(1, "right")
+
+
+def test_held_transfer_refusal_is_not_a_tool_error_or_a_dispatched_move(tracker):
+    from hexashell.research.pos import Pos
+
+    pos = Pos("Inspect", {"head": b"rgb"}, lambda event: None, adaptive=True)
+    gate = dict(arm="right", action="transport", reason="identity_lost")
+    record = dict(name="both", kwargs={}, stateful=False, arm_instances={"right": 2},
+                  summary=dict(execution_check=gate, steps_used=0), error="RobotError: gate")
+    for i in range(2):
+        pos.begin_cell()
+        pos.after_cell("", [record], error="refused")
+        attempt = tracker.update([record], step=9, instance_id=3, goal="inspect", error="refused")
+        assert attempt["outcome"] == "execution_check" and attempt["arm"] == "right"
+        assert attempt["instance_id"] == 2 and not attempt["progress"]["physical"]
+        assert attempt["route"] == "verify" and attempt["failures"] == i + 1
+        assert pos.latest_feedback["last_failure"]["execution_check"] == gate
+        assert pos.latest_feedback["last_failure"]["type"] == "execution_check"
+        assert not pos.latest_feedback["action_outcomes"]
+    assert attempt["pattern"] == "static"
+    assert not pos.motion_epoch and not tracker.report().get("tool_error")

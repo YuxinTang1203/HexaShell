@@ -9,9 +9,11 @@ from dataclasses import replace
 import cv2
 import numpy as np
 
-from ...geometry import homogeneous, wrap_deg
+from ...geometry import angle_between, homogeneous, wrap_deg
 from ...motion import ik
-from ...motion.pose import rotation_of
+from ...motion.driver import REACH_DEG, REACH_M
+from ...motion.pose import finger_flip, rotation_of
+from .local_geometry import edge_advice
 from .workspace import GeometryWorkspace
 
 
@@ -142,6 +144,18 @@ def _tilt_preview(driver, arm, start, point, angles):
             path, _ = ik.line_path(chain, start, sol.q, chain.grasp_pose(sol.q), driver.speed)
             if path is not None:
                 return dict(arm=arm, xyz=list(point), pitch=angle, yaw=yaw, roll=roll, path="line", gentle=True)
+    return None
+
+
+def _aligned_yaw(driver, arm, xyz, yaw):
+    """Require actual position and wrist agreement. Respect the realized jaw flip."""
+    pose = driver.grasp_pose(arm)
+    if not math.dist(pose[:3, 3], xyz) <= REACH_M or driver.squeezing(arm):
+        return None
+    expected = rotation_of(90., yaw, 0.)
+    for angle, rotation in ((yaw, expected), (wrap_deg(yaw + 180.), finger_flip(expected))):
+        if angle_between(pose[:3, :3], rotation) <= math.radians(REACH_DEG):
+            return angle
     return None
 
 
@@ -293,6 +307,56 @@ def _grasp_fields(result, lift_m, *, resume_contact=False):
                   "Verify actual object motion.")
 
 
+def _open_gap(driver, arm):
+    """Use the tighter of the reported and commanded gripper openings."""
+    model = driver.rig.gripper
+    readings = driver.now.arms[arm].gripper, driver.grip_goal[arm]
+    if not all(math.isfinite(v) for v in readings):
+        return 0.
+    return min(model.open_gap_m, *(model.gap(v, False) for v in readings))
+
+
+def _resume_hover(driver, result, top):
+    """Recheck a fresh grasp from a measured hover, without declaring an arrival.
+
+    A camera move can put the open hand above the object *before* a plan exists.
+    Retain the ranked choice. Replace its route only if a direct descent and
+    both lift previews still pass from the real joints with the same jaw axis.
+    """
+    best = result["candidates"][0]
+    contact = best["contact"]
+    arm, xyz = contact["arm"], contact["xyz"]
+    error = result["uncertainty_m"]
+    if (best["lift_status"] != "full" or best["previous_failures"] or not 0 <= error <= REACH_M
+            or driver.blocked[arm] or driver.short[arm] is not None or driver.holding(arm) is not False):
+        return
+    at = driver.grasp_pose(arm)[:3, 3]
+    clearance = float(at[2] - top)
+    # A high transit, a wrist still too close to the object or an unaligned
+    # camera view cannot stand in for the opening approach.
+    if not min(PREGRASP_CLEARANCES_M) + error <= clearance <= max(PREGRASP_CLEARANCES_M) + TRIAL_M:
+        return
+    aligned = _aligned_yaw(driver, arm, [*xyz[:2], at[2]], contact["yaw"])
+    if aligned is None:
+        return
+    gap = _open_gap(driver, arm)
+    offset = math.dist(at[:2], xyz[:2])
+    margin = (gap - best["projected_width_m"]) / 2
+    if not margin - offset > error:
+        return
+    plan, _ = _preview(driver, arm, xyz, aligned, float(at[2]), result["lift_m"], resume_contact=True)
+    if not plan or plan["lift_status"] != "full":
+        return
+    remaining = margin - max(offset, plan["preview"]["closing_offset_m"])
+    if not remaining > error:
+        return
+    best.update(plan, min_side_margin_m=remaining)
+    result.update(resume_contact=True, revision_check={
+        "basis": "measured_hover", "clearance_m": clearance, "xy_error_m": offset, "gap_m": gap})
+    result["note"] = ("First candidate starts at the measured hover. Inspect clearance and preview "
+                      "the contact leg before descending. " + result["note"])
+
+
 def _grasp(gaph, t, arm, limit, result, lift_m):
     _grasp_fields(result, lift_m)
     if not _complete(t) or (t.grip_yaw is None and not t.round):
@@ -332,7 +396,13 @@ def _grasp(gaph, t, arm, limit, result, lift_m):
             sections.append(item)
 
     def rank(item):
-        return (item["previous_failures"], item["center_offset_m"] - item["min_side_margin_m"])
+        # Preserve the measured Fast axis when recentering its section
+        # changes XY by at most the current measurement uncertainty. Keep
+        # the corrected center and recheck every leg, including the lift.
+        measured = (gaph.adaptive and not t.round and item["yaw"] == t.grip_yaw
+                    and item["center_offset_m"] <= result["uncertainty_m"])
+        return (item["previous_failures"], not measured,
+                item["center_offset_m"] - item["min_side_margin_m"])
 
     # Six sections per measurement, at most three approach heights and two empty arms.
     # Retry lower only for an approach/descent problem, never to relax the contact checks.
@@ -370,7 +440,16 @@ def _grasp(gaph, t, arm, limit, result, lift_m):
     result["rejections"] = dict(rejected)
     if result["candidates"]:
         result["arm"] = result["candidates"][0]["contact"]["arm"]
+        if gaph.adaptive and not result.get("last_contact_check"):
+            _resume_hover(driver, result, t.top)
         return dict(result, status="estimated")
+    # A failed central width fit can still leave interpretable outer edges.
+    # Keep this optional inspection separate from IK and the candidate list.
+    if (gaph.adaptive and not sections and t.size[1] + 2 * _error(t) >= result["open_gap_m"]
+            and t.top - t.size[2] + _error(t) < geometry[3] < t.top - _error(t)):
+        advice = edge_advice(workspace, geometry, t.size, _error(t))
+        if advice:
+            result["local_geometry"] = advice
     if not sections and rejected.get("insufficient_opening") == sum(rejected.values()) > 0:
         return dict(result, status="no_candidate", reason="probed_sections_exceed_opening")
     if rejected["trial_lift_ik"] or rejected["trial_lift_path"]:

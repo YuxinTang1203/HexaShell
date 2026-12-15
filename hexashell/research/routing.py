@@ -47,6 +47,10 @@ def route(attempt, *, choice=False, release=None, observation=None, geometry=Non
             return decision("repair", pattern, warning + (attempt.get("advice") or "Change the approach."),
                             review=not partial)
     if geometry and geometry["status"] in ("needs_observation", "no_candidate"):
+        if geometry.get("local_geometry"):
+            return decision("observe", geometry["status"],
+                            "Inspect the local outer edge at the assumed height. Check the opposing surface "
+                            "and finger clearance in current views before choosing any contact.", review=bool(pattern))
         advice = {
             "no_vertical_contact_below_top": "Thin or uncertain target. Check grip_yaw and fingertip clearance "
                                              "in a different view. Do not lower the contact through the support.",

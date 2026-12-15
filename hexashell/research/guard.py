@@ -229,6 +229,10 @@ class ActionGuard:
             }
         )
 
+    def pending_contact(self, arm, identity):
+        leg = self._next.get(arm)
+        return bool(leg and leg["instance_id"] == identity and leg["step"] == self.host.snap.step)
+
     def _retire(self, reason):
         """End a plan comparison. Revoke pose evidence, never a native obstruction."""
         self._next.clear()

@@ -23,9 +23,11 @@ _ADVICE = {
     "dropped": ("observe", "Relocate the lost object. Recheck the hold and transport path before retrying."),
     "blocked": ("observe", "Inspect actual contact and clearance before another approach or release."),
     "unreachable_or_path": ("compute", "Preview a different reachable approach, path or arm."),
+    "execution_check": ("verify", "No motion was dispatched. Inspect this arm's grip and current gate evidence "
+                        "before deciding whether to continue. Do not retry or confirm blindly."),
     "tool_error": ("repair", "Correct the tool or code error. Do not replay earlier motions blindly."),
 }
-_FAILURES = {"empty_grasp", "dropped", "blocked", "unreachable_or_path", "tool_error"}
+_FAILURES = {"empty_grasp", "dropped", "blocked", "unreachable_or_path", "tool_error", "execution_check"}
 _ARMS = ("left", "right")
 
 
@@ -127,6 +129,12 @@ class AttemptTracker:
         if args.get("dry_run") or result.get("dry_run"):
             return
         ran = record.get("stateful", False)
+        # Paired requests are checked before either side moves. Attribute a
+        # refusal only to the side named by the host, never both or the last focus.
+        check = result.get("execution_check")
+        if error and not ran and check and check.get("arm") in _ARMS:
+            yield check["arm"], "execution_check", None
+            return
         arm = args.get("arm", result.get("arm"))
         if arm not in _ARMS:
             arm = None

@@ -3,6 +3,8 @@
 
 def extend(base, modules):
     mixins = [AdaptiveMixin] if "adaptive" in modules else []
+    if "adaptive" in modules and "gaph" in modules:
+        mixins.append(ApproachMixin)
     if "adaptive" in modules and "openvl" in modules:
         mixins.append(MemoryMixin)
         if "gaph" in modules:
@@ -98,6 +100,47 @@ class AdaptiveMixin:
         """Bind future attempts to a measured Thing. Call without arguments to clear."""
         return self._call("adaptive_focus", (_id(target),),
                           dict(reference=_id(reference), operation=operation, arm=arm, lift_m=lift_m))
+
+
+class ApproachMixin:
+    def approach(self, target, *, arm=None):
+        """Move the empty hand to a chosen Thing's checked contact. Never close.
+
+        This explicitly selects a target. Each leg is a native goto from the
+        measured pose. A changed plan or missed arrival stops the cell.
+        """
+        from ..robot.proxy import RobotError
+        from ..robot.results import Thing
+
+        version = (target.guidance or {}).get("version") if isinstance(target, Thing) else None
+        identity = _id(target)
+        op = self._call("adaptive_approach", (identity,), dict(arm=arm, version=version))
+        side = op["arm"]
+        token = op["operation_id"], op["plan_revision"]
+        stages = ("pregrasp", "contact") if op["waypoint"]["stage"] == "pregrasp" else ("contact",)
+        for stage in stages:
+            leg = op.get("waypoint") or {}
+            pose = leg.get("preview", {})
+            if (leg.get("stage") != stage or pose.get("arm") != side or pose.get("grip") != "open"
+                    or op.get("instance_id") != identity or op.get("arm") != side
+                    or (op.get("operation_id"), op.get("plan_revision")) != token):
+                raise RobotError("Approach changed. Inspect the current operation before moving")
+            preview = self.goto(**pose, dry_run=True)
+            if not preview.dry_run or not preview.ok:
+                raise RobotError(f"Approach stopped before {stage}. Inspect the path: {preview}")
+            move = self.goto(**pose)
+            status = self.action_status(side)
+            op = status["operation"] or {}
+            receipt = op.get("arrival") or {}
+            if (not move.ok or not move.moved or receipt.get("step") != status["step"]
+                    or receipt.get("stage") != stage or receipt.get("status") != "matched"
+                    or receipt.get("outside_projected_margin") or status["gate"]["restricted"]
+                    or (stage == "contact" and (status["arrival"] or {}).get("close_blocked"))
+                    or (status["arrival"] or {}).get("obstruction_step") is not None
+                    or op.get("instance_id") != identity or op.get("arm") != side
+                    or (op.get("operation_id"), op.get("plan_revision")) != token):
+                raise RobotError(f"Approach stopped after {stage}. Check robot.action_status({side!r}) before closing")
+        return move
 
 
 class CarryMixin:

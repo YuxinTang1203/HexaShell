@@ -153,3 +153,24 @@ def test_bounded_detached_index_and_observation_routing():
     mem.observe(block(3, views=["head"], err_mm=float("nan")), current=True, source={})
     assert mem.suggest(3)["action"] == "change_view"
     json.dumps(mem.query(3), allow_nan=False)
+
+
+def test_missing_visibility_in_a_live_grip_is_distinct_from_an_identity_conflict():
+    mem = ObjectMemory()
+    mem.observe(block(), current=True, source={})
+    mem.motion(step=43, arm="right", outcome="holding", instance_id=1)
+    mem.motion(step=49, arm="right")
+    mem.observe(Thing(1, "block", False, why_missing="occluded"), current=True, source={})
+    for step in (49, 57, 60, 61, 62, 64):
+        mem.motion(step=step, arm="right")
+        suggestion = mem.suggest(1, gap="task")
+        assert suggestion["action"] == "verify_lift" and "right" in suggestion["reason"]
+        assert mem.query(1)["status"] == "missing" and not mem.query(1)["geometry"]
+        assert mem.suggest(1, gap="identity")["action"] == "inspect_identity"
+        assert mem.suggest(1, gap="ambiguous")["action"] == "inspect_identity"
+    mem.revoke("right", "carry_conflict")
+    assert mem.suggest(1, gap="task")["action"] == "inspect_identity"
+    assert mem.query(1)["review"]["outcome"] == "unverified"
+    mem.motion(step=70, arm="right", outcome="holding", instance_id=1,
+               association={"intended_instance_id": 2})
+    assert mem.suggest(1, gap="task")["action"] == "inspect_identity"

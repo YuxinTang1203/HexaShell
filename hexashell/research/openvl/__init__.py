@@ -11,7 +11,9 @@ OpenVL visual evidence
   checks candidate ambiguity first. On PerceptionChoiceRequired
   inspect the numbered image, then use o = robot.locate_candidate(binding_id, n)
   with its one-based number. This measures that mask and returns a native Thing.
-  robot.find returns a native score-ordered list. Its indices are NOT OpenVL numbers.
+  For masks = robot.find(cam, text), inspect the score-ordered list and use
+  robot.measure(masks[i]) on the chosen mask before moving. The zero-based
+  list index i, Mask.id, one-based OpenVL number and Thing.id are distinct.
   A mask is a hypothesis. Inspect found, geometry and uncertainty before acting.
   Never replay earlier actions in a stopped cell.
 * Keep the returned Thing o. After a viewpoint change, refresh with

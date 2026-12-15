@@ -198,3 +198,81 @@ def test_native_refusal_does_not_move_or_offer_a_fallback_target(setup):
     with pytest.raises(ValueError):
         tracker.suggest("left", (np.nan, 0, 1))
     assert before == setup.host.snap.step
+
+
+@pytest.mark.parametrize("mode", ["follow", "stationary", "gap", "duplicate", "one_view", "part", "competing"])
+def test_suspect_needs_two_independent_matching_in_hand_fits_across_motion(setup, mode):
+    tracker = close(setup, offset=0.)
+    # Real observed aperture readings at close and after a probe, in native
+    # normalized units. Driver still reports a hold at either aperture.
+    setup.host.driver.now.arms["left"].gripper = .06537
+    assert tracker.view("left")["reason"] == "aperture_changed"
+    first = held_row(setup)
+    thing = setup.scene.records[1].thing
+    tracker.observe(thing, first)
+    tracker.observe(thing, first)
+    current = tracker.view("left")
+    assert current["status"] == "suspect" and current["recheck"] == "probe_then_remeasure"
+    before = thing.center_xyz
+    # A native probe with stable aperture and synthetic multiview measurements.
+    setup.act("goto", by=(0., 0., .017), **DOWN)
+    setup.host.driver.now.arms["left"].gripper = .06002 if mode != "gap" else .16
+    tracker.after({"name": "goto"}, {}, {})
+    second = held_row(setup)
+    fresh = setup.scene.records[1].thing
+    if mode != "duplicate":
+        second["source"]["measurement_id"] = "m3"
+    if mode != "stationary":
+        fresh.center_xyz = setup.block.center
+    else:
+        fresh.center_xyz = before
+    if mode == "part":
+        fresh.size = tuple(n / 2 for n in fresh.size)
+    if mode == "one_view":
+        fresh.views = ["head"]
+    if mode == "competing":
+        setup.scene.carried["right"][1] = np.eye(4)
+    tracker.observe(fresh, second)
+    view = tracker.view("left")
+    if mode == "follow":
+        assert view["reason"] == "tracked_multiview" and view["risk"] == "tentative", view
+        assert view["center_xyz"] == pytest.approx(fresh.center_xyz, abs=1e-5)
+        assert "height_m" not in view
+        assert tracker.suggest("left", (-.15, -.15, .855))["status"] == "preview"
+    else:
+        assert view["risk"] == "high" and "center_xyz" not in view
+
+
+@pytest.mark.parametrize("mode", ["fragment", "on_table", "detached", "entire", "conflict"])
+def test_partial_geometry_cannot_supply_an_independent_lift_vote(setup, mode):
+    # Recorded public box sizes and centre offset after a vertical lift. Only
+    # the lower strip was measured. Re-use the native host and registered masks.
+    setup.thing.size = (.0505, .0499, .0518)
+    setup.thing.err_mm = 3.1
+    tracker = close(setup, offset=0.)
+    setup.act("goto", by=(0., 0., .045), **DOWN)
+    tracker.after({"name": "goto"}, {}, {})
+    before = tracker.view("left")
+    row = held_row(setup)
+    record = setup.scene.records[1]
+    fresh = record.thing
+    record.held_by = None
+    fresh.warning = None
+    fresh.on = "table" if mode == "on_table" else "something at z 0.809"
+    fresh.err_mm = 2.7
+    if mode != "entire":
+        fresh.size = (.0546, .0172, .0115)
+    x, y, z = before["center_xyz"]
+    fresh.center_xyz = (x + (.08 if mode == "detached" else .01402), y, z - .02334)
+    if mode == "conflict":
+        setup.host.driver.now.arms["left"].gripper -= .15
+    tracker.observe(fresh, row)
+    view = tracker.view("left")
+    vote = tracker.check_lift("left", {"status": "inconsistent", "residual_m": .027184})
+    if mode == "fragment":
+        assert view["center_xyz"] == before["center_xyz"]
+        assert view["uncertainty_m"] > before["uncertainty_m"]
+        assert view["status"] == "predicted" and view["reason"] == "partial_fit"
+        assert vote["status"] == "unknown" and vote["reason"] == "partial_fit"
+    else:
+        assert view["risk"] == "high" and vote["status"] == "inconsistent"

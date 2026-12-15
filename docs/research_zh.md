@@ -2,7 +2,19 @@
 
 这个分支以 HexaShell 上游 `7988c6a` 为基础，迁移范围是 RoboDojo 双臂 RGB 配置。三个模块从原项目的 `gaph_minimal.json` 所选实现迁入，共用 HexaShell 的 Episode、沙箱、Scene、SAM3 和 Driver v2。策略进程无需导入 PyRUA。原始项目仅用于可选的新旧结果对照。
 
-新增的 [adaptive 模式](adaptive_zh.md) 将实例记忆、三类进展、几何候选和失败恢复接入同一轮决策。下文的原始 full 配置继续用于对照。统一请求上限 `HEXASHELL_PAIRED_REQUEST_LIMIT` 默认为 0，正值会覆盖下文请求上限并同时约束原生组。
+建议先用 `minimal_native`。它沿用 HexaShell 完整操作说明、原生感知和驱动，叠加 PyRUA 的 PoS、OpenVL 与精简 GAPH。扩展实验使用 [adaptive 模式](adaptive_zh.md)。
+
+| 比较项 | `minimal_native` | `adaptive` |
+| --- | --- | --- |
+| 感知 | 原生 Scene 测量，OpenVL 负责目标选择与来源关联 | 共用原生测量，另跟踪物体身份、部件和夹持关系 |
+| GAPH | 可选 Fast 和 AGP，模型决定是否使用或修改 | 自动查询几何、排序候选、预检路径、增量更新 |
+| 执行 | 模型调用原生 `goto` 和 `gripper`，保留驱动自身检查 | 另有操作阶段、显式 `approach`、闭爪与搬运限制、恢复建议 |
+| PoS | PyRUA 精简组合的事件调度与完成审核 | 增加基于操作状态和证据的审核触发与限制 |
+| 用途 | 评估迁移后精简组合的效果 | 单独研究自动干预、执行连续性及其代价 |
+
+两种模式都由模型决定动作。两者的差异涉及三个模块，直接比较无法分离 GAPH 的贡献。`--ablation` 是扩展模式的消融，不能用来估计精简组合中单个模块的作用。
+
+统一请求上限 `HEXASHELL_PAIRED_REQUEST_LIMIT` 默认为 0，正值会覆盖下文请求上限并同时约束原生组。
 
 ## 直接运行
 
@@ -14,14 +26,14 @@ bash scripts/check_research.sh
 bash scripts/run_research.sh general_pickup 1 19 0
 ```
 
-参数依次为任务、评测种子、布局、GPU 编号。可继续传入局数和日志名称。在线命令默认使用全量组合。运行前需要 RoboDojo 仿真环境可用，SAM3 正在服务，模型端点已配置。本机 `config/env.sh` 引用了已有的模型凭据配置，文件由 Git 忽略。可设置自己的 `HEXASHELL_API_BASE`、`HEXASHELL_MODEL` 和 `OPENAI_API_KEY`。其他机器的安装步骤见下文。
+参数依次为任务、评测种子、布局、GPU 编号。可继续传入局数和日志名称。在线命令默认使用 `minimal_native`。运行前需要 RoboDojo 仿真环境可用，SAM3 正在服务，模型端点已配置。本机 `config/env.sh` 引用了已有的模型凭据配置，文件由 Git 忽略。可设置自己的 `HEXASHELL_API_BASE`、`HEXASHELL_MODEL` 和 `OPENAI_API_KEY`。其他机器的安装步骤见下文。
 
 | 运行方式 | 设置 |
 |---|---|
 | 自适应调度与任务几何 | `HEXASHELL_RESEARCH=adaptive` |
 | [独立消融](adaptive_zh.md#独立消融) | `adaptive_no_pos`、`adaptive_no_openvl`、`adaptive_no_gaph` |
 | PyRUA 冻结版精简组合，Fast 和 AGP 按需使用 | `HEXASHELL_RESEARCH=minimal` |
-| 保留 HexaShell 全部操作说明，其余沿用精简组合 | `HEXASHELL_RESEARCH=minimal_native` |
+| 研究脚本默认，保留 HexaShell 全部操作说明，其余沿用精简组合 | `HEXASHELL_RESEARCH=minimal_native` |
 | 三模块加自动抓姿提示和按需维护 | `HEXASHELL_RESEARCH=full` |
 | 任意子集 | 例如 `HEXASHELL_RESEARCH=pos,openvl` 或 `HEXASHELL_RESEARCH=gaph` |
 | 原生智能体 | `HEXASHELL_RESEARCH=off` |
@@ -34,11 +46,11 @@ HEXASHELL_SCRIPT="$PWD/bench/research_smoke.py" bash scripts/run_research.sh gen
 
 最后一条用固定脚本在扩展坞场景中测试感知和运动预检。它不调用模型、不移动手臂。评测器会记录未完成，因为任务要求把扩展坞抬高 10 厘米。请检查 `cells.jsonl` 中的测量、Fast 参数、AGP 投影、预检结果和零步数。该脚本中的查询语句只用于这个开发场景。
 
-原生部署文件默认 `research: "off"`，便于继续使用上游工具。研究启动脚本默认 32 个执行回合、32 次共享 HTTP 请求、480 秒、每次最多 2400 个输出 Token、单次超时 90 秒。全量模式下，维护、重试、压缩和执行共用 HTTP 上限。关闭研究模块时沿用原生回合限制，HTTP 上限不生效。跨配置比较时请核对实际请求数。可通过同名大写环境变量加 `HEXASHELL_` 前缀覆盖设置，例如 `HEXASHELL_RESEARCH_MAX_REQUESTS=48`。
+原生部署文件默认 `research: "off"`，便于继续使用上游工具。研究启动脚本默认 32 个执行回合、32 次共享 HTTP 请求、480 秒、每次最多 2400 个输出 Token、单次超时 90 秒。研究模式下，维护、重试、压缩和执行共用 HTTP 上限。关闭研究模块时沿用原生回合限制，HTTP 上限不生效。跨配置比较时请核对实际请求数。可通过同名大写环境变量加 `HEXASHELL_` 前缀覆盖设置，例如 `HEXASHELL_RESEARCH_MAX_REQUESTS=48`。
 
 ## PyRUA 精简版基线
 
-`minimal` 对应 PyRUA 的 `outputs/reach/minimal-v1/after` 冻结配置。它在 HexaShell 里运行 PoS、OpenVL、原生多视角测量和两个可选的 GAPH 工具。运行不需要安装 PyRUA。原生默认值仍为 `off`，研究脚本仍默认 `full`。以 32 次共享请求、480 秒、Driver v2 运行一个布局可用以下命令。
+`minimal` 对应 PyRUA 的 `outputs/reach/minimal-v1/after` 冻结配置。它在 HexaShell 里运行 PoS、OpenVL、原生多视角测量和两个可选的 GAPH 工具。运行不需要安装 PyRUA。原生默认值仍为 `off`，研究脚本默认 `minimal_native`。以 32 次共享请求、480 秒、Driver v2 运行一个布局可用以下命令。
 
 ```bash
 HEXASHELL_RESEARCH=minimal bash scripts/run_research.sh general_pickup 1 19 0
@@ -62,7 +74,7 @@ Fast 读取原始测量的中心和闭合方向，默认按中心横坐标选择
 
 PoS 使用冻结版的事件调度和完成审核，忽略 `HEXASHELL_POS_ADAPTIVE`。默认维护总预算为整局的 20%，每阶段为整局的 10%，单阶段上限为 120 秒且受请求超时限制。480 秒预算下，两阶段共需 96 秒，普通开局预留 32 秒给最终审核，因此初始状态通常只做本地记录。辅助调用和执行调用共用请求上限。
 
-复测原始三个布局时，分别使用种子和布局组合 `0/8`、`1/19`、`2/25`。批量入口可显式指定 `--profiles off minimal minimal_native full adaptive`。九组默认计划保持不变。
+复测原始三个布局时，分别使用种子和布局组合 `0/8`、`1/19`、`2/25`。批量入口可显式指定 `--profiles off minimal minimal_native full adaptive`。默认计划只配对 `off` 与 `minimal_native`。
 
 ```bash
 for pair in 0-8 1-19 2-25; do
@@ -122,7 +134,7 @@ OpenVL 的 `visual_data`、`visual_candidate`、`visual_project`、`locate_candi
 
 ### PoS 按需维护
 
-启用 PoS 后，默认使用 `HEXASHELL_POS_ADAPTIVE=1`。开局保留原始任务作为未完成目标。每个工具执行后，本地更新动作结果、测量来源、证据时效、子目标和失败反馈。未调用模型维护时，执行上下文的状态标记为 `local_tracking`。若维护失败，状态会显示失败原因。不把夹持反馈或执行模型自述升级为已完成的任务。
+以下调度适用于扩展配置。精简组合沿用上文的冻结版调度。扩展配置启用 PoS 后，默认使用 `HEXASHELL_POS_ADAPTIVE=1`。开局保留原始任务作为未完成目标。每个工具执行后，本地更新动作结果、测量来源、证据时效、子目标和失败反馈。未调用模型维护时，执行上下文的状态标记为 `local_tracking`。若维护失败，状态会显示失败原因。不把夹持反馈或执行模型自述升级为已完成的任务。
 
 PoS 的主要职责是根据公开证据维护物理实体、属性和关系（`world`），区分尚待确认的信息（`epistemic`）和原任务未完成的目标（`achievement`），并维护当前关注项（`active_gap`）。执行和审核模型共享 `decision`。它标明上次审核到哪一步、当前目标、未完成目标编号和新观测来源。动作、测量和意图按原始时序保留。审核可以调整下一步目标，不会改写刚才那次尝试属于哪个目标。新反馈会撤下已使用的动作建议，保留经审核的目标。发生运动后，执行模型仅保留旧世界状态的实体编号和时间标记，仍可看到任务缺口、最新动作和新测量。完整历史保留给独立审核。若独立审核明确拒绝候选、随后修复也失败，审核疑点仍可见，拒绝的状态和动作建议不会生效。
 

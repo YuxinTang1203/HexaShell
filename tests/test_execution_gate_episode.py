@@ -109,3 +109,35 @@ assert not robot.action_status("left")["gate"]["restricted"]
     )
     stats = result["research"]["adaptive"]["execution_gate"]
     assert stats["emergency"] == stats["used"] == stats["refused"] == 1
+
+
+def test_unnamed_grip_without_independent_receipt_has_live_look_check(run):
+    result, _, events, _ = run([
+        [fakes.python_call("""
+o=robot.measure("red")
+x,y,z=o.center_xyz
+robot.goto("left", (x,y,z+.1),pitch=90,yaw=0,roll=0)
+robot.goto("left", (x,y,z),pitch=90,yaw=0,roll=0)
+robot.goto("left", (x,y,z), grip="close")
+before=robot.state().step
+try:
+    robot.goto("left",by=(0,0,.08))
+except RobotError:
+    pass
+else:
+    raise AssertionError("unbound carry")
+""")],
+        [fakes.python_call("""
+r=robot.check_recovery("left")
+assert r["check"]["kind"]=="look" and r["check"]["source"]=="execution_gate",r
+assert robot.state().step==before
+""")],
+        [fakes.python_call("""
+assert robot.action_status("left")["gate"]["evidence"]["source"]=="raw_view"
+assert robot.state().step==before
+""")],
+        [fakes.finish_call()]], profile="adaptive", pos_budget_fraction=0)
+    assert result["research"]["adaptive"]["execution_gate"]["refused"] == 1
+    assert any(e["kind"]=="adaptive_attempt" and e["attempt"]["outcome"]=="execution_check" for e in events)
+    assert any(e["kind"]=="adaptive_route" and e["next"]["reason"]=="execution_check"
+               and e["next"].get("check",{}).get("kind")=="look" for e in events)

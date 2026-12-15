@@ -211,6 +211,7 @@ def test_native_prompt_profile_and_motion_denominators(tmp_path):
     ("adaptive_no_openvl", "adaptive_release_displacement"),
     ("adaptive_no_openvl", "adaptive_carry_preview"),
     ("adaptive_no_gaph", "adaptive_carry_preview"),
+    ("adaptive_no_gaph", "adaptive_approach"),
 ])
 def test_disabled_module_cannot_publish_held_object_events(tmp_path, mode, kind):
     folder = _write(tmp_path, mode)
@@ -220,3 +221,15 @@ def test_disabled_module_cannot_publish_held_object_events(tmp_path, mode, kind)
     replayed = analyze([folder])
     assert not replayed["runs"]
     assert kind in str(replayed["excluded"])
+
+
+@pytest.mark.parametrize("event", [
+    dict(kind="gaph_initialized", options={"profile": "extended"}),
+    dict(kind="gaph_hint"), dict(kind="gaph_query"), dict(kind="adaptive_route"),
+])
+def test_rejects_extended_behavior_in_minimal_native(tmp_path, event):
+    folder = _write(tmp_path, "minimal_native")
+    with (folder / "events.jsonl").open("a") as log:
+        log.write(json.dumps(event) + "\n")
+    report = analyze([tmp_path])
+    assert len(report["excluded"]) == 1 and not report["runs"]

@@ -394,7 +394,19 @@ class ObjectMemory:
             return choose("ground", "Select a numbered candidate in a fresh view before measuring.")
         record = self.query(instance_id)
         gap = gap.lower()
-        event = (record["review"] or {}).get("outcome")
+        review = record["review"] or {}
+        event = review.get("outcome")
+        arm = review.get("arm")
+        intended = (review.get("association") or {}).get("intended_instance_id")
+        # Failed segmentation can leave the original, uninterrupted grip in
+        # place. Do not turn that absence into either a new identity search or
+        # advice to measure the same occluded pixels again on every turn.
+        if (record["status"] == "missing" and event == "holding"
+                and self._carrying.get(arm) == instance_id and intended in (None, instance_id)
+                and "identity" not in gap and "ambig" not in gap):
+            return choose("verify_lift", f"Could not localize Thing#{instance_id}. Inspect the {arm} grip and "
+                          "movement in a current raw view. Check for slip before transport. "
+                          "A failed measurement alone does not establish a drop or a correct grasp.")
         if record["status"] == "missing" or "identity" in gap or "ambig" in gap:
             return choose("inspect_identity", "Compare an archived view with fresh numbered masks and texture.")
         if not record["current"]:

@@ -358,3 +358,28 @@ def test_lift_tilt_from_predicted_and_real_joints_is_only_a_preview(native):
     assert held["tilt_preview"]["pitch"] in (70., 80.)
     assert held["tilt_preview"]["xyz"][:2] == list(state.at[:2])
     assert driver.actions == 0
+
+
+def test_adaptive_preserves_rechecked_fast_axis_unless_failed_or_shifted(native, monkeypatch):
+    robot, host, gaph, _ = native
+    gaph.adaptive = True
+    o = robot.measure("red block")
+    fast = robot.fast_grasp(o)["contact"]
+    assert fast["yaw"] == o.grip_yaw and o.err_mm > 0
+    delta = 0.
+    # Both synthetic sections still have to pass the native path checks.
+    def alternatives(workspace, t, geometry, rejected):
+        for angle, width, shift in ((o.grip_yaw + 90., .025, 0.), (o.grip_yaw, .04, delta)):
+            x, y, z = fast["xyz"]
+            yield dict(xyz=[x + shift, y, z], yaw=angle, projected_width_m=width,
+                       min_side_margin_m=(host.rig.gripper.open_gap_m - width) / 2, center_offset_m=shift)
+    monkeypatch.setattr(query, "_sections", alternatives)
+    def first():
+        return robot.task_geometry(o, limit=1)["candidates"][0]["contact"]
+    assert first()["yaw"] == fast["yaw"]
+    gaph.failure_history = lambda *args: [fast]
+    assert first()["yaw"] != fast["yaw"]
+    gaph.failure_history = None
+    delta = o.err_mm / 1000 + .001
+    assert first()["yaw"] != fast["yaw"]
+    assert host.driver.actions == 0

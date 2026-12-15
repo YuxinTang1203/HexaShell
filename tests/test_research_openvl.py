@@ -610,3 +610,71 @@ def test_explicit_refresh_uses_saved_identity_and_current_pixels(native):
     for invalid in (True, str(red.id), 99999):
         with pytest.raises(CallFailed, match="Thing.id"):
             r.remeasure(invalid)
+
+
+def test_find_native_indices_are_separate_and_retire_after_motion(native):
+    v, robot = native.v, native.robot
+    v.before_tool()
+    masks = robot.find("head", "block")
+    before = [(m.id, m.score, m.pixels.copy()) for m in masks]
+    calls = len(native.scene.sam.calls)
+    route, = v.after_tool()["routed_perception"]
+    assert route["native_masks"] == [
+        {"index": 0, "mask_id": masks[0].id, "candidate_number": 2},
+        {"index": 1, "mask_id": masks[1].id, "candidate_number": 1},
+    ]
+    assert "robot.measure(masks[i])" in route["selection_hint"]
+    assert len(native.scene.sam.calls) == calls and not native.scene.things()
+    for m, (identity, score, pixels) in zip(masks, before):
+        assert (m.id, m.score) == (identity, score) and np.array_equal(m.pixels, pixels)
+    v.before_tool()
+    first = robot.measure(masks[0], cams=["head"])
+    link, = v.after_tool()["measurement_evidence"]
+    assert first.found and first.masks["head"].id == masks[0].id
+    assert link["candidate_number"] == 2 and link["instance_id"] == first.id
+    v.before_tool()
+    robot.find("head", "block")
+    robot.wait(1)
+    stale, = v.after_tool()["routed_perception"]
+    assert "native_masks" not in stale and "robot.measure" not in stale["selection_hint"]
+
+
+@pytest.mark.parametrize("failure", ["picture_limit", "grounding"])
+def test_optional_annotation_failure_preserves_native_find_only(native, monkeypatch, failure):
+    v, robot = native.v, native.robot
+
+    def fail(*args):
+        raise CallFailed("RobotError", failure)
+
+    monkeypatch.setattr(v, "_attach" if failure == "picture_limit" else "_invoke", fail)
+    v.before_tool()
+    masks = robot.find("head", "block")
+    packet = v.after_tool()
+    assert not packet.get("images")
+    assert len(masks) == 2 and masks[0].score >= masks[1].score
+    assert not native.scene.things() and not native.table.step
+    assert native.scene.text_proposals is None
+    assert not packet["routed_perception"][0].get("images")
+    if failure == "picture_limit":
+        assert any(e["kind"] == "openvl_annotation_unavailable" for e in native.events)
+    else:
+        assert packet["routed_perception"][0]["route_status"] == "grounding_error"
+    v.before_tool()
+    absent = robot.measure("not-a-real-colour")
+    assert not absent.found and absent.id == 0
+    with pytest.raises(CallFailed, match=failure):
+        robot.measure("block")
+    assert not native.scene.things()
+    assert robot.measure(masks[0], cams=["head"]).found
+
+
+def test_optional_find_annotation_does_not_suppress_episode_end(native, monkeypatch):
+    from hexashell.kernel.host import Stop
+
+    def end(*args):
+        raise Stop("episode over")
+
+    monkeypatch.setattr(native.v, "_invoke", end)
+    with pytest.raises(Stop, match="episode over"):
+        native.robot.find("head", "block")
+    assert native.scene.text_proposals is None

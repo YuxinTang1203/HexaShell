@@ -1,6 +1,6 @@
 <h1 align="center">HexaShell&nbsp;&nbsp;<picture><source media="(prefers-color-scheme: dark)" srcset="assets/hexafuture-logo-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/hexafuture-logo-light.png"><img src="assets/hexafuture-logo-light.png" alt="HexaFuture" height="40" align="absmiddle"></picture></h1>
 
-**RoboDojo research branch** · [PoS, OpenVL and minimal GAPH](docs/research_zh.md) · Run the full profile with `bash scripts/run_research.sh general_pickup 1 19 0`.
+**RoboDojo research branch** · [PoS, OpenVL and minimal GAPH](docs/research_zh.md) · Run PoS, OpenVL and minimal GAPH with the native manual using `bash scripts/run_research.sh general_pickup 1 19 0`.
 
 <p align="center">
   <strong>A Universal Harness for Robot Coding Agents in Simulation and the Real World</strong>

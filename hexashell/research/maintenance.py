@@ -19,6 +19,30 @@ _EFFECT_REVIEWS = frozenset({"placement_check", "lift_mismatch", "effect_mismatc
                              "blocked", "blocked_descent", "missing_descent"})
 
 
+def _repeated_check(intervention):
+    """A precondition still blocking the same hand, not a Python exception."""
+    attempt = intervention.get("attempt") or {}
+    check = (intervention.get("execution_checks") or {}).get(attempt.get("arm"))
+    return bool(check and attempt.get("outcome") == "execution_check" and attempt.get("failures", 0) >= 2
+                and check["step"] == attempt["step"])
+
+
+def _missing_hold(intervention):
+    """One physical grip episode, even when observations and intent change."""
+    op = intervention.get("operation") or {}
+    result = op.get("result") or {}
+    arm, identity = op.get("arm"), result.get("instance_id")
+    if (intervention["next"]["reason"] in ("identity", "verify_hold", "verify_lift")
+            and (intervention.get("object") or {}).get("status") == "missing"
+            and not intervention.get("execution_checks")
+            and not intervention["next"].get("check")
+            and op.get("phase") == "holding" and result.get("outcome") == "holding"
+            and arm and identity and identity == op.get("instance_id") and "revoked_step" not in result
+            and result.get("step") is not None):
+        return arm, identity, result.get("close_step", result["step"])
+    return None
+
+
 def _review_evidence(pos, intervention, reason):
     """Only count observations not already reviewed in this motion epoch."""
     attempt = intervention.get("attempt") or {}
@@ -31,7 +55,35 @@ def _review_evidence(pos, intervention, reason):
         source = pos.evidence[ref]
         if (source["type"] == "image" and source["sequence"] > 0 and source.get("current_eligible")
                 and source["motion_epoch"] == pos.motion_epoch and ref in pos.image_bytes):
-            keys.add(("image", source["label"], source["sha256"]))
+            # A delivery label can contain a fresh frame number even if the
+            # camera pixels are unchanged. Deduplicate by actual content.
+            keys.add(("image", source["sha256"]))
+    if reason == "object_selection":
+        # A numbered list can contain one object twice, or its parts.
+        # The most recent call may be a warning on an unrelated object.
+        usable = set()
+        for choice in intervention["choices"]:
+            identity = choice["instance_id"]
+            m = pos.current_measurements.get(identity)
+            source = pos.evidence.get(choice.get("evidence_id"), {})
+            if (not source.get("current_eligible") or source.get("type") != "tool"
+                    or source.get("motion_epoch") != pos.motion_epoch
+                    or not m or m.get("warning") or choice.get("warning") or choice.get("identity_evidence")
+                    or choice["views"] < 2 or not choice.get("center_xyz") or not m.get("current_eligible")
+                    or m["motion_epoch"] != pos.motion_epoch or m["evidence_id"] not in pos.pending
+                    or (m["evidence_id"], m["call"]) != (choice.get("evidence_id"), choice.get("call"))
+                    or not m.get("center_xyz")):
+                continue
+            usable.add(("measurement", identity, tuple(m["center_xyz"]), m.get("top"), m.get("grip_yaw")))
+        return usable if len(usable) >= 2 else set()
+    if reason == "held_identity":
+        # A prediction or a measurement of a different object cannot establish
+        # what is in the hand. Only inspect current, delivered raw views.
+        return {k for k in keys if k[0] == "image"}
+    if attempt.get("outcome") == "execution_check":
+        # A refusal has no physical effect. Only new raw pixels can inform
+        # this diagnostic. A nearby object's measurement is insufficient.
+        return {k for k in keys if k[0] == "image"} if _repeated_check(intervention) else set()
     measurement = pos.latest_measurement or {}
     if (measurement.get("current_eligible") and measurement.get("motion_epoch") == pos.motion_epoch
             and measurement.get("evidence_id") in pos.pending and measurement.get("center_xyz") is not None):
@@ -40,8 +92,20 @@ def _review_evidence(pos, intervention, reason):
     if reason == "placement_check":
         # Only post-motion camera evidence can inform a placement review.
         return {key for key in keys if key[0] == "image"}
-    # Allow one diagnosis of a measured target's stalled local geometry.
-    # Unrelated old measurements do not make repeated code/preview errors informative.
+    # The cell that proves a loop cannot also have new info by definition.
+    # A still-current, unreviewed observation from earlier in this epoch
+    # can diagnose repeated previews or a pair of actual path refusals even
+    # without a GAPH plan. Never infer a target from measurement order.
+    stalled = (attempt.get("outcome") == "observed" and reason in ("preview_loop", "exploration_stall")
+               and reason == attempt.get("pattern"))
+    refused = (attempt.get("outcome") == "unreachable_or_path" and attempt.get("failures", 0) >= 2
+               and reason in ("unreachable", "unreachable_or_path"))
+    if stalled or refused:
+        target = attempt.get("instance_id")
+        return {k for k in keys if k[0] == "image" or
+                (k[0] == "measurement" and k[1] is not None and target in (None, k[1])
+                 and not measurement.get("warning"))}
+    # Old measurements do not make arbitrary tool/code errors informative.
     if (reason not in _EFFECT_REVIEWS and reason != "relative_operation" and not progress.get("info")
             and (reason in ("tool_error", "unreachable_or_path") or not intervention.get("geometry"))):
         return set()
@@ -200,6 +264,7 @@ class Maintenance:
         self.round_cap = None
         self.review_epoch = None
         self.reviewed_inputs = set()
+        self.reviewed_grips = set()
         self.follow = 0
         self.last_review_turn = 0
         self.review_input = {}
@@ -308,8 +373,18 @@ class Maintenance:
             decision = intervention["next"]
             # Use observed interaction and uncertainty, never task text
             # or elapsed turns alone, to spend a shared request on review.
-            if decision["request_review"] and self.pos.pending:
+            grip = _missing_hold(intervention)
+            if grip:
+                # Let a due PoS checkpoint diagnose a missing held instance
+                # before the model loops. Retain cost, completion and evidence gates.
+                reason = "held_identity" if grip not in self.reviewed_grips and self.pos.pending else None
+            elif decision["request_review"] and self.pos.pending:
                 reason = decision["reason"]
+            elif (not self.rounds and self.pos.pending and not self.pos.revision
+                  and decision["reason"] == "multiple_instances" and intervention.get("choices")
+                  and not decision.get("check") and not intervention.get("execution_checks")
+                  and plan["trigger"] in ("initial", "stale_state_checkpoint", "stale_state_reserved_chain")):
+                reason = "object_selection"
             elif (not self.rounds and self.pos.pending and not self.pos.revision
                   and intervention.get("focus", {}).get("reference") and intervention.get("geometry")):
                 reason = "relative_operation"
@@ -322,7 +397,7 @@ class Maintenance:
                 inputs = _review_evidence(self.pos, intervention, reason)
                 if not inputs - self.reviewed_inputs:
                     gate = "already_reviewed" if inputs else "no_new_evidence"
-                ordinary = reason not in _EFFECT_REVIEWS
+                ordinary = reason not in _EFFECT_REVIEWS and not _repeated_check(intervention)
         # The next execution request and a possible final chain stay available.
         planner = 0 if final else (3 if routine else 1)
         reserve_time = 2 * self.stage if routine else 0
@@ -347,6 +422,8 @@ class Maintenance:
         self.proactive = routine
         if routine and intervention:
             self.reviewed_inputs.update(inputs)
+            if reason == "held_identity":
+                self.reviewed_grips.add(grip)
             if ordinary:
                 self.round_cap = self.proactive_attempts + 2
         self.last_review_turn = ep.turns

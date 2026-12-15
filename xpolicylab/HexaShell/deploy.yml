@@ -89,8 +89,8 @@ wrap_up_s: 30.0
 # per-episode records, relative to the HexaShell checkout ($HEXASHELL_RESULT_DIR overrides)
 result_dir: results
 
-# Optional RoboDojo research modules. HEXASHELL_RESEARCH=full enables all three.
-research: "off"  # adaptive | full | off | comma-separated subset of pos,openvl,gaph
+# Optional RoboDojo research modules. The research launcher selects minimal_native unless explicitly overridden.
+research: "off"  # minimal_native | minimal | adaptive | full | off | comma-separated subset of pos,openvl,gaph
 paired_request_limit: 0  # optional matched cap for native and research trials
 recovery_policy: ""  # optional offline JSON counts for adaptive
 qwen_no_thinking: false  # optional Qwen preset, temperature 0 and seed 1700 + eval_seed

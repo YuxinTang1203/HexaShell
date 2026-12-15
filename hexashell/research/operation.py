@@ -182,6 +182,10 @@ class Operations:
                 fields.update(arm=arm)
         self._update(row, **fields)
 
+    def accept_candidate(self):
+        """An explicit approach accepts the current target without retiring its legs."""
+        self._update(self.active, provisional=False)
+
     def failure(self, reason, row=None, *, step=None, refusal=None):
         row = row or self.active
         if not row:
@@ -532,6 +536,10 @@ class Operations:
             )
             if k in event
         }
+        if effect == "holding" and event.get("continued"):
+            previous = row.get("result") or {}
+            if previous.get("outcome") == "holding" and previous.get("instance_id") == observed:
+                result["close_step"] = previous.get("close_step", previous["step"])
         if (
             effect == "holding"
             and row["instance_id"]

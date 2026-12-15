@@ -175,6 +175,8 @@ class OpenVL:
         for row in self._routes:
             if row.get("source"):
                 row["source"] = self.frame_context(row["source"]["image_id"])
+                if not row["source"]["current_camera_pixels"]:
+                    row.pop("native_masks", None)
                 row["selection_hint"] = self._selection_hint(row)
             row["image_contexts"] = [self.frame_context(ref) for ref in row.get("images", ())]
             packet.setdefault("routed_perception", []).append(row)
@@ -558,6 +560,10 @@ class OpenVL:
         candidates = row.get("candidates", [])
         if not candidates or not row.get("binding_ids"):
             return "No selectable mask. Check visibility, a different camera or a revised description."
+        if row.get("native_masks"):
+            return ("Inspect the list returned by robot.find. For the chosen zero-based index i, "
+                    "use robot.measure(masks[i]) on that list now, without repeating the text query. "
+                    "candidate_number is the separate one-based OpenVL number.")
         binding = row["binding_ids"][0]
         number = "1" if len(candidates) == 1 else "n"
         prefix = "" if len(candidates) == 1 else f"Inspect numbers 1–{len(candidates)} and choose n. "
@@ -576,11 +582,17 @@ class OpenVL:
             assessment = assess_ambiguity(self.groundings[binding]["data"],
                                           score_margin=self.ambiguity_score_margin,
                                           duplicate_mask_iou=self.duplicate_mask_iou)
+        except Stop:
+            raise
         except Exception as exc:
             message = f"PerceptionRoutingError: {exc}"
             self._routes.append({"route_status": "grounding_error", "error": message,
                                  "routing": {"primitive": name, "query": query, "camera": view.cam}})
             self.event("grounding_error", primitive=name, error=message)
+            if name in ("find", "missing"):
+                # A mask list or native not-found result selects nothing.
+                # Keep both available if optional annotations fail.
+                return None
             raise CallFailed("RobotError", message) from exc
         finally:
             client.proposals = None
@@ -596,7 +608,13 @@ class OpenVL:
         elif assessment["choice_required"]:
             self._refresh_id = None
             row["route_status"] = "choice_required" if name == "measure" else "explicit_mask_list"
-            self._deliver(row)
+            try:
+                self._deliver(row)
+            except CallFailed as exc:
+                if name != "find":
+                    raise
+                self.event("annotation_unavailable", primitive=name, error=str(exc))
+                row["images"] = []
             # Keep the complete native payload in the event log. Duplicated
             # renderer prose and normalized coordinates can bury the choice.
             self._routes.append({key: row[key] for key in (
@@ -611,6 +629,19 @@ class OpenVL:
                              f"{binding!r}, then robot.locate_candidate({binding!r}, n) with its "
                              "one-based number. No implicit geometry was returned. Do not replay prior actions.")
         return binding
+
+    def _link_find(self, masks, binding):
+        """Link the actual native list, after Scene's score and duplicate filters."""
+        if not masks or not self._routes:
+            return
+        route = self._routes[-1]
+        if route.get("route_status") != "explicit_mask_list" or route["binding_ids"] != [binding]:
+            return
+        # Never infer a candidate from index or similarity. Ties stay unknown.
+        route["native_masks"] = [
+            {"index": i, "mask_id": m.id, "candidate_number": self._candidate_number(binding, m, cleaned=False)}
+            for i, m in enumerate(masks)
+        ]
 
     def dispatch(self, name, args, kwargs):
         """Record public outcomes and motion epochs without issuing extra robot calls."""
@@ -687,6 +718,7 @@ class OpenVL:
                     else:
                         self._mask_bindings = {k: v for k, v in self._mask_bindings.items() if k in scene.masks}
                         self._mask_bindings.update({m.id: binding for m in result})
+                        self.history.safely(self._link_find, result, binding)
                 return result
             if name == "measure":
                 # Fast and AGP take integer instance IDs. Recover that spelling

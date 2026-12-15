@@ -39,7 +39,7 @@ class Continuation:
             from .held_pose import HeldPose
 
             adaptive.held_pose = HeldPose(adaptive.host, adaptive.log)
-        self.gate = ExecutionGate(adaptive)
+        adaptive.gate = self.gate = ExecutionGate(adaptive)
         self.raw_pictures = set()
         self.visible = set()
         self.before = {}
@@ -110,6 +110,9 @@ class Continuation:
 
     def dispatch(self, name, args, kwargs):
         (arm,) = args
+        if name == "adaptive_approach":
+            from .native_action import prepare_approach
+            return prepare_approach(self.a, arm, **kwargs)
         if name == "adaptive_confirm":
             return self.gate.confirm(arm, **kwargs)
         if name == "adaptive_held_pose" and self.a.held_pose:
@@ -245,19 +248,27 @@ class Continuation:
         if restrictions:
             data["execution_checks"] = restrictions
             data.pop("held_lift", None)
-            if decision["reason"] in (
-                "native",
-                "held_lift",
-                "test_lift",
-                "motion_consistent",
-                "inspect_tilt",
-                "carry_path",
-                "relative_geometry",
-                "tool_error",
-            ):
-                decision.update(
-                    mode="verify",
-                    reason="execution_check",
-                    advice="Inspect the restricted hand and current evidence before transport or release.",
-                )
+            side = next(iter(restrictions))
+            check = self.a._recovery_check()
+            if check and check["arm"] in restrictions:
+                side = check["arm"]
+            if decision["reason"] not in ("identity_lost", "hold_mismatch", "target_mismatch", "dropped"):
+                decision.pop("check", None)
+                evidence = self.visible or self.gate.status(side)["evidence"]
+                if not evidence and check and check.get("source") == "execution_gate":
+                    decision["check"] = check
+                action = f"Inspect robot.check_recovery({side!r}) and the actual grip before continuing."
+                held = data.get("held_pose", {}).get(side, {})
+                identity = held.get("instance_id")
+                if identity and held.get("recheck") == "remeasure_in_hand":
+                    action = f"Keep the grip. Check a raw view and robot.remeasure({identity}) from clear views."
+                elif identity and held.get("recheck") == "probe_then_remeasure":
+                    action = (f"Only if safe, try a small vertical probe and robot.remeasure({identity}) "
+                              "again. Inspect actual motion and grip stability.")
+                if evidence:
+                    if not held.get("recheck"):
+                        action = "Review the actual grip before continuing."
+                    action += (f" Inspect the current evidence in robot.action_status({side!r})['gate']. "
+                               "Only confirm one action if the evidence resolves the risk.")
+                decision.update(mode="verify", reason="execution_check", advice=action)
         return data

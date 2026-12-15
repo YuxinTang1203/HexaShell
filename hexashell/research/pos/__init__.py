@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from .memory import _bounded_public
 from .progress import ProgressLite
 
+_PUBLIC_CALL_LIMIT = 40
+
 VISUAL_KEYS = (
     "routed_perception",
     "source",
@@ -65,6 +67,7 @@ class Pos(ProgressLite):
         self.recent_actions = deque(maxlen=4)
         self.latest_measurement = None
         self.measured_at = {}
+        self.current_measurements = {}
         self.last_gripper = None
         self.previous_warnings = set()
         self.last_failure_sequence = None
@@ -114,6 +117,8 @@ lists unverified releases by arm. For need_view, show a fresh unobstructed robot
 after withdrawal. For inspect_view, compare the intended instance and destination in
 the listed images. If displaced, remeasure both before correction. If obscured, keep
 the gap open and change view. A release or an image alone cannot establish placement.
+When adaptive.next.review is present, compare that reviewed suggestion against
+the native constraints before the next cell. It supplies no motion authorization.
 Read decision with belief.
 Compare the open goal and knowledge gaps with newer
 results before choosing an action. Check the previous expectation against what
@@ -235,6 +240,50 @@ observation. A newer result supersedes any previous next-step advice.
                 ):
                     decision["unreviewed_" + key] = record["evidence_id"]
         return decision
+
+    def bind_review(self, intervention):
+        """Expose a current, committed suggestion alongside an advisory route.
+
+        Only the next executor message reads this text. It never supplies a
+        command, overrides a native check or changes the operation phase.
+        """
+        decision = intervention["next"]
+        decision.pop("review", None)
+        if (
+            not self.adaptive
+            or self.last_status != "committed"
+            or self.committed_sequence != self.sequence
+            or self.committed_epoch != self.motion_epoch
+            or self.directive_sequence != self.sequence
+            or self.directive_epoch != self.motion_epoch
+            or self.directive_revision != self.revision
+            or not self.directive
+            or self.directive["goal_id"] not in self._eligible_goals()
+            or self.directive["mode"] not in ("act", "observe", "recover")
+        ):
+            return
+        # A reviewer can suggest how to inspect an occluded hand, but
+        # cannot authorize a transfer or choose a new object for it.
+        inspect_hold = (decision["reason"] in ("identity", "verify_hold", "verify_lift") and self.directive["mode"] == "observe"
+                        and (intervention.get("operation") or {}).get("phase") == "holding"
+                        and (intervention.get("object") or {}).get("status") == "missing")
+        if (
+            not inspect_hold and decision["reason"] not in (
+                "native", "knowledge_gap", "static", "cycle", "drift",
+                "exploration_stall", "preview_loop", "belief_trapping", "multiple_instances",
+            )
+            or decision.get("check")
+            or intervention.get("execution_checks")
+            or (not inspect_hold and (intervention.get("unverified_reports") or intervention.get("held_pose")))
+            or intervention.get("placement_check")
+        ):
+            return
+        decision["review"] = dict(
+            revision=self.revision,
+            goal_id=self.directive["goal_id"],
+            mode=self.directive["mode"],
+            next_step=self.directive["next_step"],
+        )
 
     def executor_state(self):
         state = self.context()
@@ -680,6 +729,8 @@ observation. A newer result supersedes any previous next-step advice.
     def _record_reports(self, records, last_motion, visual):
         """Expose measurements and actuation in call order without modifying audited world facts."""
         eid = f"obs-{self.sequence}"
+        if last_motion >= 0:
+            self.current_measurements.clear()
         for i, record in enumerate(records):
             if record.tool not in ("measure", "openvl_remeasure", "openvl_locate_candidate", "locate_candidate"):
                 continue
@@ -723,6 +774,13 @@ observation. A newer result supersedes any previous next-step advice.
             }
             if record.error:
                 self.latest_measurement["error"] = record.error
+            # A failed refresh revokes this ID only. Keep the call as well as
+            # the observation ID: one Python cell can measure several Things.
+            if self.adaptive and (identity := summary.get("id")):
+                if eligible and i >= len(records) - _PUBLIC_CALL_LIMIT:
+                    self.current_measurements[identity] = self.latest_measurement
+                else:
+                    self.current_measurements.pop(identity, None)
         for outcome in self.latest_feedback["action_outcomes"]:
             if outcome["tool"] == "gripper":
                 self.last_gripper = {"evidence_id": eid, "motion_epoch": self.motion_epoch, **outcome}
@@ -785,7 +843,7 @@ observation. A newer result supersedes any previous next-step advice.
                 "error": getattr(r, "error", None),
             }
             for r in records
-        ][-40:]
+        ][-_PUBLIC_CALL_LIMIT:]
         self.last_actions = _bounded_public(actions)
 
         self._observe(tool_name, public, actions, delivered)

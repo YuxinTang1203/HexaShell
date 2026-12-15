@@ -14,6 +14,7 @@ from ..vision.overlay import jpeg
 from ..xpl.session import RoboDojoSession
 from .execution import ExecutionFeedback
 from .maintenance import Maintenance
+from .native_action import action_line, approach_note
 
 
 def _json(value):
@@ -36,6 +37,7 @@ def _parameters(name, args, kwargs):
         "adaptive_confirm": ("arm",),
         "adaptive_held_pose": ("arm",),
         "adaptive_carry": ("arm",),
+        "adaptive_approach": ("instance_id",),
         "adaptive_operation": ("arm",),
         "adaptive_recovery_check": ("arm",),
         "adaptive_focus": ("instance_id",),
@@ -128,7 +130,7 @@ class Research:
             from .gaph import GUIDE, MINIMAL_GUIDE, Gaph, pickup_prompt
 
             self.gaph = Gaph(host, self.log, minimal=self.minimal, adaptive="adaptive" in selected)
-            if not self.minimal:
+            if not self.minimal and "adaptive" not in selected:
                 self.guides.append(GUIDE)
         if "openvl" in selected:
             from .openvl import OpenVL
@@ -224,6 +226,7 @@ class Research:
                 if reviewed:
                     self.adaptive.review(revision)
                     intervention = self.continuation.decision(checks, low)
+                    self.pos.bind_review(intervention)
                 self.adaptive.routes[intervention["next"]["mode"]] += 1
                 self.log(dict(kind="adaptive_route", sequence=self.pos.sequence, reviewed=reviewed, **intervention))
             # Replace the current view instead of accumulating full belief snapshots in history.
@@ -247,6 +250,8 @@ class Research:
                     self.maintenance.limit - self.maintenance.attempts
                 )
             context = "POS_CONTEXT\n" + _json(state) + "\n" + self.pos.runtime_context()
+            if intervention and (line := action_line(intervention, gaph=self.gaph)):
+                context += "\nNEXT ACTION\n" + line
             messages.append({"role": "user", "content": context})
             self.log(dict(kind="research_context", turn=self.ep.turns + 1, context=context))
         elif self.adaptive:
@@ -260,6 +265,8 @@ class Research:
             if self.maintenance.limit:
                 state["requests_left_including_this_reply_and_reviews"] = self.maintenance.limit - self.maintenance.attempts
             context = "ADAPTIVE_CONTEXT\n" + _json(state)
+            if intervention and (line := action_line(intervention, gaph=self.gaph)):
+                context += "\nNEXT ACTION\n" + line
             messages.append({"role": "user", "content": context})
             self.log(dict(kind="research_context", turn=self.ep.turns + 1, context=context))
         elif hints:
@@ -345,11 +352,18 @@ class Research:
                     advice = self.adaptive.measured(value, record["summary"]["current_at_measurement"])
                     self.continuation.measured(value, advice)
                     # Keep advisory copies out of Scene and its identity/freshness checks.
-                    value = replace(value, guidance=advice)
+                    notes = list(value.notes)
+                    op = advice.get("operation") or {}
+                    if (advice.get("current") and op.get("waypoint")
+                            and op.get("plan_source") == "ranked" and op.get("instance_id") == value.id):
+                        notes.append(approach_note(op))
+                    value = replace(value, guidance=advice, notes=notes)
             return value
         except CallFailed as exc:
             if self.adaptive and getattr(exc, "result", None) is not None:
                 record["summary"] = _summary(exc.result, arrival=True)
+            if hasattr(exc, "execution_check"):
+                record["summary"]["execution_check"] = exc.execution_check
             record["error"] = f"{exc.kind}: {exc.text}"[:1000]
             raise
         except Exception as exc:
@@ -376,6 +390,11 @@ class Research:
             if self.adaptive:
                 self.adaptive.recorded(record, session.step)
                 self.continuation.after(record, self.ep.turn_pictures[first:], self.picture_sources)
+                if isinstance(value, Move) and record["stateful"]:
+                    arrival = self.adaptive.guard.context().get(value.arm) or {}
+                    leg = arrival.get("plan_check")
+                    if arrival.get("step") == session.step and leg:
+                        value.notes.append(f"Thing#{leg['instance_id']} {leg['stage']} {leg['status']}. {leg['advice']}")
                 if isinstance(value, Grip) and record["stateful"]:
                     check = self.adaptive._recovery_check(value.arm)
                     if check and check["reason"] in ("identity_lost", "target_mismatch", "empty_grasp"):
