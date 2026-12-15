@@ -11,6 +11,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 env_file=${HEXASHELL_ENV:-$here/config/env.sh}   # machine settings: see config/env.example.sh
 [ -f "$env_file" ] || { echo "no machine settings: copy config/env.example.sh to config/env.sh (or set HEXASHELL_ENV)" >&2; exit 2; }
 source "$env_file"
+source "$here/scripts/kit-dialog/setup.sh"
 mkdir -p "$here/logs"
 log="$here/logs/$name.log"
 cd "$ROBODOJO_ROOT"

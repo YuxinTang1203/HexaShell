@@ -571,6 +571,7 @@ def test_drop_on_the_way_is_noted():
     lost = driver.goto("left", by=(0.0, 0.0, 0.05))
     assert "what it held has slipped out" in str(lost), str(lost)
     assert lost.dropped and not lost.ok, str(lost)
+    assert lost.dropped_arms == ("left",)
     arms.grip_floor = 0.4
     driver.gripper("left", "open")
     assert driver.gripper("left", "close").holding is True

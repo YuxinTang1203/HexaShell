@@ -175,6 +175,7 @@ class ContactAssociation:
     def __init__(self, host, objects):
         self.host, self.objects = host, objects
         self._approach = None
+        self.disputed = set()
         self._held = {}
         self._caught = {}
         self._unresolved = {}
@@ -191,7 +192,8 @@ class ContactAssociation:
         driver = self.host.driver
         pick = driver.held_thing.get(arm)
         carried = self.host.scene.carried
-        if (not pick or driver.holding(arm) is not True or driver.caught.get(arm) is None
+        if (not pick or pick[0] in self.disputed or driver.holding(arm) is not True
+                or driver.caught.get(arm) is None
                 or set(carried.get(arm, {})) != {pick[0]}):
             return None
         return None if self._claimed_elsewhere(arm, pick[0]) else pick[0]
@@ -291,6 +293,9 @@ class ContactAssociation:
         pick = self.host.driver.held_thing.get(arm) if holding else None
         peers = candidate.get("peers", {}) if candidate else {}
         carrier = next(iter(carried)) if len(carried) == 1 else None
+        if (carrier in self.disputed or (focus and focus.get("instance_id") in self.disputed)
+                or (thing is not None and thing.id in self.disputed) or (pick and pick[0] in self.disputed)):
+            return _unknown("identity_conflict")
         if holding and carrier and self._claimed_elsewhere(arm, carrier):
             return _unknown("other_arm_carry")
         rebound = False
@@ -380,7 +385,9 @@ class ContactAssociation:
             identities = {identity, prior.get("native_carrier_id", identity)}
             carried = set(self.host.scene.carried.get(arm, {}))
             pick = self.host.driver.held_thing.get(arm)
-            if self.host.driver.holding(arm) is False:
+            if identities.intersection(self.disputed):
+                reason = "identity_conflict"
+            elif self.host.driver.holding(arm) is False:
                 reason = "hold_lost"
             elif self.host.driver.caught.get(arm) is not self._caught[arm]:
                 reason = "new_close"

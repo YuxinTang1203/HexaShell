@@ -354,6 +354,8 @@ class _Record:
 class Scene:
     #: Optional observer of the exact SAM results used for native text queries.
     text_proposals = None
+    # Optional per-call check before a candidate can overwrite a remembered solid or hand link.
+    identity_review = None
     #: SAM3's words for the bare table top (see TABLE_WORDS)
     table_words = TABLE_WORDS
     #: the camera that sees the whole table, and the order measurements try the cameras in (a robot with
@@ -927,6 +929,18 @@ class Scene:
                       grip_yaw=None if shape.round else round(float(self.grip_yaw(shape)), 1), on=on, on_z=on_z,
                       views=list(shape.views), err_mm=_round_err(shape.err_mm), warning=warning, masks=masks,
                       seq=snap.seq, round=shape.round, notes=notes, step=snap.step)
+        if self.identity_review is not None and (reason := self.identity_review(thing)):
+            if prior is not None:
+                return Thing(id=thing_id, label=label, found=False, why_missing=reason,
+                             seq=snap.seq, step=snap.step)
+            # A new selection may identify a different object at the same spot.
+            # Do not merge it with the disputed record or inherit its text label.
+            thing.id = thing_id = self.next_thing
+            self.next_thing += 1
+            thing.label = target.label
+            rec = None
+            thing.notes.append(reason)
+            self.identity_review(thing)
         bottom = float(shape.bottom)
         if not shape.single:
             height = float(shape.top - shape.bottom)

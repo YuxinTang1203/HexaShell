@@ -12,6 +12,7 @@ from pathlib import Path
 from hexashell.motion.driver import RAISE_LAG_M
 
 from .replay_adaptive import analyze as validate_runs
+from .replay_adaptive import reported_drops
 
 THRESHOLD_MM = 1000 * RAISE_LAG_M
 ARMS = ("left", "right")
@@ -41,6 +42,10 @@ def replay(events):
             continue
         if event.get("steps", 0) <= 0:
             continue
+        if kind in ("goto", "home"):
+            for side in reported_drops(event):
+                if side in holds:
+                    holds.pop(side)["drop_line"] = line
         if kind == "home":
             sides = event.get("arms", ARMS)
             for side in [sides] if isinstance(sides, str) else sides:
@@ -52,8 +57,6 @@ def replay(events):
             raise ValueError("Missing or invalid motion arm")
         if kind == "goto":
             # A native Blocked halt still executed. A goto_refused or preview did not.
-            if event.get("dropped") and arm in holds:
-                holds.pop(arm)["drop_line"] = line
             arrivals[arm] = (line, event)
             continue
         # End follow-up at the next actual gripper command on that arm.
@@ -112,8 +115,8 @@ def analyze(roots):
         "note": "Descriptive only. would_flag approximates the guard from a same-arm goto held up, "
         "without intentional contact or a drop. Legacy logs omit the exact open-hand and collision "
         "checks, unrounded lag, and in-motion grip commands. Only executed gripper closes count. "
-        "Unknown includes missing arrivals or lag. A drop is a same-arm goto drop report before "
-        "the next gripper command, home or trace end. No report does not establish retention. "
+        "Unknown includes missing arrivals or lag. A drop is a loss reported for that hand during "
+        "goto or home before follow-up ends. No report does not establish retention. "
         "Episode success does not identify a successful close. Counterfactual outcomes are unknown.",
         "threshold_mm": THRESHOLD_MM,
         "historical": summarize(historical),

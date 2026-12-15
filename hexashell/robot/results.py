@@ -52,6 +52,11 @@ class Move:
     release_report: bool = False
     # One IK endpoint for goto(**alternative_preview). The path still needs that dry run.
     alternative_preview: dict | None = field(default=None, compare=False, repr=False)
+    # Advisory check of the requested grip and (if executed) the actual arrival.
+    path_review: dict | None = field(default=None, compare=False, repr=False, kw_only=True)
+    geometry_review: dict | None = field(default=None, compare=False, repr=False, kw_only=True)
+    # A stationary hand can lose its hold while the other moves.
+    dropped_arms: tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def ok(self) -> bool:
@@ -142,6 +147,7 @@ class Homing:
     steps_left: int | None = None
     notes: list[str] = field(default_factory=list)
     dropped: bool = False  # what a gripper held slipped out on the way
+    dropped_arms: tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def ok(self) -> bool:

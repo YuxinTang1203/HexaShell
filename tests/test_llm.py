@@ -401,3 +401,23 @@ def test_claude_unsigned_thinking_is_not_sent_back():
     finally:
         gw.close()
         fake.close()
+
+
+def test_campus_multimodal_timeout_is_retried_and_charged(monkeypatch):
+    monkeypatch.setattr(llm, "RETRY_PAUSE", (0.01, 1.0, 0.01))
+    fake = FakeGateway()
+    events, attempts = [], []
+    gw = llm.Gateway(fake.url, "k", "m", retries=1, log=events.append)
+    gw.before_attempt = lambda: attempts.append(1)
+    message = "Download multimodal file timed out"
+    error = json.dumps({"error": {"message": message, "code": "invalid_parameter_error"}}).encode()
+    try:
+        fake.script[:] = [(400, JSON, [error]), (200, SSE, STREAM)]
+        reply = gw.ask([{"role": "user", "content": "hi"}], [], deadline=time.monotonic() + 10)
+        assert reply.attempts == len(attempts) == 2
+        assert [e["status"] for e in events] == [400, 200]
+        for other in ("bad image", "[]", _refusal(message).decode(), error.decode().replace("timed out", "invalid")):
+            assert not llm._media_timeout(400, other)
+    finally:
+        gw.close()
+        fake.close()

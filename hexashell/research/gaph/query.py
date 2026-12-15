@@ -14,6 +14,7 @@ from ...motion import ik
 from ...motion.driver import REACH_DEG, REACH_M
 from ...motion.pose import finger_flip, rotation_of
 from .local_geometry import edge_advice
+from .placement import containment, footprint, support_geometry
 from .workspace import GeometryWorkspace
 
 
@@ -28,19 +29,6 @@ def _error(t):
     return t.err_mm / 1000 if t.err_mm is not None and math.isfinite(t.err_mm) and t.err_mm >= 0 else None
 
 
-def _footprint(t):
-    """Convex XY footprint, box or ellipse. Yaw is the short axis."""
-    length, width, _ = t.size
-    if t.round:
-        angles = np.linspace(0, 2 * math.pi, 48, endpoint=False)
-        xy = np.column_stack((np.cos(angles), np.sin(angles)))
-    else:
-        xy = np.array([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]])
-    yaw = math.radians(t.grip_yaw or 0.)
-    c, s = math.cos(yaw), math.sin(yaw)
-    return ((xy * (.5 * width, .5 * length)) @ [[c, s], [-s, c]] + t.center[:2]).astype(np.float32)
-
-
 def _size_range(t, metric):
     # Expand each side of the measured box by the position error; a heuristic, not a calibrated CI.
     delta = 2 * _error(t)
@@ -50,11 +38,11 @@ def _size_range(t, metric):
     return [max(0., x - delta), x + delta]
 
 
-def _relation(t, base, operation, metric, result):
-    result.update(reference_id=base.id, reference_uncertainty_m=_error(base))
+def _relation(t, base, operation, metric, result, *, opening=None):
+    result.update(reference_id=base.id, reference_uncertainty_m=_error(base), status="needs_observation")
     if not _complete(t) or not _complete(base):
         return dict(result, reason="incomplete_boxes")
-    weak = any(len(o.views) < 2 or o.warning or _error(o) is None for o in (t, base))
+    weak = any(len(set(o.views)) < 2 or o.warning or _error(o) is None for o in (t, base))
     if operation == "compare_size":
         if not isinstance(metric, str) or metric not in ("length", "width", "height", "volume"):
             raise ValueError("metric must be length, width, height or volume")
@@ -68,6 +56,13 @@ def _relation(t, base, operation, metric, result):
             return dict(result, status="estimated", size_order="smaller" if a[1] < b[0] else "larger")
         return dict(result, reason="ranges_overlap")
 
+    if any(not o.round and o.grip_yaw is None for o in (t, base)):
+        return dict(result, reason="unknown_footprint_orientation")
+    weak = weak or any((o.on or "").startswith("held by") for o in (t, base))
+    tolerance = None if weak else _error(t) + _error(base)
+    if operation == "contain":
+        return containment(t, base, opening, result, tolerance=tolerance, weak=weak)
+    result.update(support_geometry(t, base))
     offset = [x - y for x, y in zip(t.center[:2], base.center[:2])]
     gap = t.top - t.size[2] - base.top
     result.update(offset_xy_m=offset, alignment_error_m=math.hypot(*offset), support_gap_m=gap,
@@ -75,11 +70,9 @@ def _relation(t, base, operation, metric, result):
                   support_consistent=None, overlap_fraction=None,
                   note="Target minus reference. Placement is a proposed object center, not a TCP pose. "
                        "Box overlap cannot prove contact, containment or stability.")
-    if any(not o.round and o.grip_yaw is None for o in (t, base)):
-        return dict(result, reason="unknown_footprint_orientation")
     if not (t.round or base.round):
         result["axis_correction_deg"] = (base.grip_yaw - t.grip_yaw + 90) % 180 - 90
-    a, b = _footprint(t), _footprint(base)
+    a, b = footprint(t), footprint(base)
     area, _ = cv2.intersectConvexConvex(a, b)
     target_area = cv2.contourArea(a)
     if area < 0 or target_area <= 0:
@@ -87,9 +80,10 @@ def _relation(t, base, operation, metric, result):
     overlap = min(1., area / target_area)
     inset = cv2.pointPolygonTest(b, tuple(map(float, t.center[:2])), True)
     result.update(overlap_fraction=overlap, center_inset_m=inset)
-    if weak or any((o.on or "").startswith("held by") for o in (t, base)):
+    if operation != "align":
+        result["placement_consistent"] = None
+    if weak:
         return dict(result, reason="uncertain_view_or_still_held")
-    tolerance = _error(t) + _error(base)
     result.update(tolerance_m=tolerance, status="estimated")
     if operation == "align":
         # Planar alignment does not imply that either object supports the other.
@@ -100,6 +94,16 @@ def _relation(t, base, operation, metric, result):
         result["support_consistent"] = True
     else:
         result.update(status="needs_observation", reason="edge_or_uncertain_support")
+    # Full footprint support is a stricter question than possible contact.
+    if result["support_consistent"] is False or result["support_margin_m"] < -tolerance:
+        result["placement_consistent"] = False
+    elif result["support_consistent"] and result["support_margin_m"] > tolerance:
+        result["placement_consistent"] = True
+    if operation == "verify_placement":
+        if result["placement_consistent"] is False:
+            result.update(status="estimated", reason="gap_or_overhang")
+        elif result["placement_consistent"] is None:
+            result.update(status="needs_observation", reason="edge_or_uncertain_support")
     return result
 
 
@@ -357,6 +361,44 @@ def _resume_hover(driver, result, top):
                       "the contact leg before descending. " + result["note"])
 
 
+def review_candidates(gaph, t, workspace, candidates):
+    """Check both pad patches and the proposed straight descent. Retain reasons for editing."""
+    workspace._section.update(gaph.scene_constraints(t))
+    for plan in candidates:
+        c = plan["contact"]
+        angles = c["pitch"], c["yaw"], c.get("roll", 0.)
+        check = workspace.validate_grasp(c["xyz"], angles, start_xyz=plan["pregrasp"]["xyz"])
+        plan["grasp_check"] = check
+    # Keep IK and prior failure ordering within each class. A partial lift
+    # cannot displace a full lift solely because of a projection.
+    candidates.sort(key=lambda p: (p["lift_status"] != "full", p["grasp_check"]["status"] != "estimated"))
+
+
+def add_center_evidence(gaph, t, workspace, result):
+    """Compare the ranked approach with the current silhouette, without revising it."""
+    if (not gaph.center_advice or not gaph.held_pose or result.get("resume_contact")
+            or t.warning or len(workspace.cameras) != len(t.views) or len(t.views) < 2):
+        return
+    plan = result["candidates"][0]
+    pre, contact = plan["pregrasp"], plan["contact"]
+    if (plan.get("grasp_check", {}).get("status") != "estimated"
+            or any(p.get("pitch") != 90 or p.get("roll", 0) != 0 for p in (pre, contact))):
+        return
+    proposal = workspace.refine_grasp(contact["xyz"], contact["yaw"], start_xyz=pre["xyz"],
+                                      center_along=True, max_shift_m=min(.03, result["open_gap_m"] / 2))
+    if not proposal["revised"]:
+        return
+    error = proposal["after"]["error_m"]
+    offsets = proposal["along_offsets_m"]
+    spread = max(offsets) - min(offsets)
+    # Avoid suggesting edits for sub-resolution changes or inconsistent chords.
+    if proposal["shift_m"] <= 2 * max(error, spread):
+        return
+    delta = [x - y for x, y in zip(proposal["xyz"][:2], contact["xyz"][:2])]
+    result["center_evidence"] = dict(delta_xy_m=delta, shift_m=proposal["shift_m"], error_m=error,
+                                     spread_m=spread, basis="symmetric_cross_sections")
+
+
 def _grasp(gaph, t, arm, limit, result, lift_m):
     _grasp_fields(result, lift_m)
     if not _complete(t) or (t.grip_yaw is None and not t.round):
@@ -439,9 +481,15 @@ def _grasp(gaph, t, arm, limit, result, lift_m):
     result["candidates"] = (full + partial)[:limit]
     result["rejections"] = dict(rejected)
     if result["candidates"]:
+        if gaph.adaptive:
+            review_candidates(gaph, t, workspace, result["candidates"])
         result["arm"] = result["candidates"][0]["contact"]["arm"]
         if gaph.adaptive and not result.get("last_contact_check"):
             _resume_hover(driver, result, t.top)
+            if result.get("resume_contact"):
+                review_candidates(gaph, t, workspace, result["candidates"][:1])
+        if gaph.adaptive:
+            add_center_evidence(gaph, t, workspace, result)
         return dict(result, status="estimated")
     # A failed central width fit can still leave interpretable outer edges.
     # Keep this optional inspection separate from IK and the candidate list.
@@ -460,13 +508,19 @@ def _grasp(gaph, t, arm, limit, result, lift_m):
     return dict(result, reason="uncertain_or_unsuitable_section")
 
 
-def task_geometry(gaph, t, *, operation="grasp", reference=None, arm=None, metric="height", limit=3, lift_m=None):
+def task_geometry(gaph, t, *, operation="grasp", reference=None, arm=None, metric="height", limit=3,
+                  lift_m=None, opening=None, rigid_boxes=False):
+    if type(rigid_boxes) is not bool or (rigid_boxes and operation not in ("stack", "verify_placement")):
+        raise ValueError("rigid_boxes is a boolean for stack and verify_placement only")
     if type(limit) is not int or not 1 <= limit <= 6:
         raise ValueError("limit must be an integer from 1 to 6")
     if arm is not None and (not isinstance(arm, str) or arm not in gaph.host.rig.arms):
         raise ValueError("arm must be left or right")
-    if not isinstance(operation, str) or operation not in ("grasp", "stack", "place", "align", "compare_size"):
-        raise ValueError("operation must be grasp, stack, place, align or compare_size")
+    if not isinstance(operation, str) or operation not in (
+            "grasp", "stack", "place", "align", "compare_size", "contain", "verify_placement"):
+        raise ValueError("operation must be grasp, stack, place, align, compare_size, contain or verify_placement")
+    if opening is not None and operation != "contain":
+        raise ValueError("opening is only for contain")
     if lift_m is not None and (operation != "grasp" or type(lift_m) not in (int, float)
                               or not 0 < lift_m <= np.finfo(float).max):
         raise ValueError("lift_m must be a finite positive total rise in metres for a grasp")
@@ -481,4 +535,20 @@ def task_geometry(gaph, t, *, operation="grasp", reference=None, arm=None, metri
     base = gaph._current(reference)
     if base.id == t.id:
         raise ValueError("target and reference must be distinct")
-    return _relation(t, base, operation, metric, result)
+    relation = _relation(t, base, operation, metric, result.copy(), opening=opening)
+    if rigid_boxes:
+        from .box_review import review
+        check = review(gaph, t, base, operation, relation)
+        if operation == "verify_placement":
+            # Do not mix the apparent hull's offsets with the fitted boxes' verdict.
+            raw = relation
+            relation = dict(result, reference_id=base.id, reference_uncertainty_m=_error(base),
+                            raw_observation=raw, raw_placement_consistent=raw.get("placement_consistent"),
+                            note=check["scope"], support_consistent=None)
+            relation.update({k: v for k, v in check.items() if k not in ("target", "base", "scope")})
+            if check["placement_consistent"] is True:
+                relation["support_consistent"] = True
+            elif check.get("support_gap_m", 0) > check.get("tolerance_m", 0) or check.get("overlap_fraction") == 0:
+                relation["support_consistent"] = False
+        relation["box_review"] = check
+    return relation

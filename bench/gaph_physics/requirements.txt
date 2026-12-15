@@ -1,0 +1,5 @@
+mujoco==3.3.7
+glfw==2.11.1
+PyOpenGL==4.0.0
+etils==1.15.0
+absl-py==2.5.1

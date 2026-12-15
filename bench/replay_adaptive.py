@@ -15,7 +15,7 @@ from math import isfinite
 from pathlib import Path
 from statistics import mean
 
-from hexashell.research import modules
+from hexashell.research import modules, request_limit
 from hexashell.research.pos.attempts import AttemptTracker
 
 ABLATIONS = ("adaptive", "adaptive_no_pos", "adaptive_no_openvl", "adaptive_no_gaph")
@@ -23,6 +23,10 @@ ABLATIONS = ("adaptive", "adaptive_no_pos", "adaptive_no_openvl", "adaptive_no_g
 
 def _check_ablation(mode, research, counts):
     """Disabled modules must be absent even when their counters happen to be zero."""
+    if mode == "adaptive_no_agp":
+        if counts.get("minimal_agp") or research.get("gaph", {}).get("agp_opened"):
+            raise ValueError("Disabled AGP workspace active in adaptive_no_agp")
+        return
     if mode not in ABLATIONS[1:]:
         return
     disabled = mode.removeprefix("adaptive_no_")
@@ -107,9 +111,7 @@ def _protocol(result, settings, mode):
     criteria.pop("result_dir", None)  # archive location does not change the task
     shared = criteria.pop("paired_request_limit", 0)
     research = criteria.pop("research_max_requests", 0)
-    cap = shared or (research if mode != "off" else 0)
-    if type(cap) is not int or cap < 0:
-        raise ValueError("invalid request budget")
+    cap = request_limit(shared, research, enabled=mode != "off")
     controls = {k: result.get(k) for k in ("task", "seed", "layout", "instruction", "step_limit",
                                           "card", "bench", "hexashell", "layout_sha256", "protocol")}
     controls.update(settings=criteria, effective_request_limit=cap)
@@ -142,6 +144,19 @@ def _validate(r):
     if (not r["settings"]["model"] or not 0 < r["turns"] <= r["settings"]["max_turns"]
             or r["step"] > r["step_limit"]):
         raise ValueError("inconsistent limits or model")
+
+
+def reported_drops(event):
+    """Resolve driver events, including loss by the stationary hand during goto."""
+    sides = event.get("dropped_arms")
+    if sides is None:
+        # Legacy home only reported a joint flag. Do not guess which side slipped.
+        if event["kind"] == "goto" and event.get("dropped"):
+            return (event.get("arm"),)
+        return ()
+    if not isinstance(sides, (tuple, list)) or any(side not in ("left", "right") for side in sides):
+        raise ValueError("Invalid dropped_arms in motion event")
+    return tuple(dict.fromkeys(sides))
 
 
 def episode(folder):
@@ -205,21 +220,31 @@ def episode(folder):
                         if arm in ("left", "right"):
                             held.add(arm)
                             holds["trackable_holds"] += 1
-            elif kind == "goto" and e.get("steps", 0) > 0 and not e.get("dry_run"):
-                holds["executed_moves"] += 1
-                if e.get("dropped") and e.get("arm") in held:
-                    holds["drops"] += 1
-                    held.discard(e["arm"])
-            elif kind == "home" and e.get("steps", 0) > 0:
-                arms = e.get("arms", ("left", "right"))
-                for side in ([arms] if isinstance(arms, str) else arms):
-                    held.discard(side)
-                    missed[side] = 0
+            elif kind in ("goto", "home") and e.get("steps", 0) > 0 and not (e.get("dry_run") or e.get("refused")):
+                for side in reported_drops(e):
+                    if side in held:
+                        holds["drops"] += 1
+                        held.remove(side)
+                if kind == "goto":
+                    holds["executed_moves"] += 1
+                else:
+                    arms = e.get("arms", ("left", "right"))
+                    for side in ([arms] if isinstance(arms, str) else arms):
+                        held.discard(side)
+                        missed[side] = 0
             elif kind == "goto_refused" and not e.get("dry_run"):
                 holds["refused_moves"] += 1
             elif kind == "object_effect":
                 holds["effects"] += 1
                 holds["linked"] += int(e.get("instance_id") is not None)
+            elif kind == "gaph_preflight":
+                holds["geometry_previews" if e["dry_run"] else "geometry_commands"] += 1
+            elif kind == "gaph_arrival":
+                holds["geometry_arrivals"] += 1
+                holds["geometry_pose_matches"] += int(bool(e.get("pose_match")))
+                holds["geometry_contact_fits"] += int(e.get("arrival", {}).get("status") == "estimated")
+            elif kind == "minimal_agp":
+                holds["workspace_opens"] += 1
             elif kind == "adaptive_geometry":
                 holds["geometry"] += 1
                 holds["with_plan"] += int(bool(e["geometry"].get("best")))
@@ -248,7 +273,7 @@ def episode(folder):
                protocol=protocol, http_limit=cap, success=result["success"], metrics=metrics, end=result["end"],
                observations=dict(holds), suite=suite)
     if "adaptive" in selected:
-        if (suite or mode in ABLATIONS[1:]) and (
+        if (suite or mode.startswith("adaptive_no_")) and (
                 counts["research_initialized"] != 1 or "http_attempts" not in research):
             raise ValueError("Missing initialization or HTTP accounting for adaptive comparison")
         _check_ablation(mode, research, counts)
@@ -366,7 +391,7 @@ def analyze(roots):
     pairs = defaultdict(list)
     for by_mode in matches.values():
         for a, b in combinations(sorted(by_mode), 2):
-            if (a in ABLATIONS[1:] or b in ABLATIONS[1:]) and not by_mode[a][0]["suite"]:
+            if (a.startswith("adaptive_no_") or b.startswith("adaptive_no_")) and not by_mode[a][0]["suite"]:
                 continue
             # No opportunistic seed matching or arbitrary selection among reruns.
             if len(by_mode[a]) == len(by_mode[b]) == 1:

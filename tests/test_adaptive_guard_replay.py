@@ -103,3 +103,29 @@ def test_deduplicated_validated_runs_separate_online_and_historical(tmp_path):
     assert result["historical"]["would_flag"]["dropped_after_holding"] == 1
     assert result["with_online_guard"]["would_flag"]["closes"] == 1
     json.dumps(result, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    "event,expected",
+    [
+        (goto(dropped_arms=["right"], halt="Dropped"), [None, 3]),
+        (goto(dropped=True, dropped_arms=["left", "right"]), [3, 3]),
+        ({"kind": "home", "steps": 2, "dropped": True, "dropped_arms": ["right"]}, [None, 3]),
+        ({"kind": "home", "steps": 2, "dropped": True}, [None, None]),
+        (goto(dropped=True), [3, None]),
+        (goto(dropped_arms=["right"], dry_run=True), [None, None]),
+        (goto(dropped_arms=["left"], steps=0), [None, None]),
+    ],
+)
+def test_replays_agree_on_per_arm_losses(tmp_path, event, expected):
+    from bench.replay_adaptive import analyze as summarize_runs
+
+    folder = _write(tmp_path, "off")
+    events = [close("left"), close("right"), event, event]
+    with (folder / "events.jsonl").open("a") as stream:
+        for row in events:
+            print(json.dumps(row), file=stream)
+    assert [r["drop_line"] for r in replay(events)] == expected
+    observed = summarize_runs([tmp_path])["by_mode"]["off"]["observed"]
+    assert observed["drop_after_hold"]["count"] == expected.count(3)
+    assert observed["drop_after_hold"]["total"] == 2

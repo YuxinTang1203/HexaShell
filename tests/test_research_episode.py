@@ -435,11 +435,23 @@ def test_adaptive_stall_runs_audited_checkpoint_then_resumes(run):
     assert "Pick the block" in str(asked[-1][1])
 
 
-def test_adaptive_success_requires_current_image_and_independent_audit(run):
+@pytest.fixture
+def inspection_task(scene_and_table):  # noqa: F811
+    # The synthetic table never moves the block in these scheduling tests.
+    scene_and_table[1].instruction = "Inspect the red block."
+
+
+def inspection_review(ref):
+    report = final_review(ref)
+    report["unchanged_explanation"] = "The requested inspection needs only the visible block."
+    return report
+
+
+def test_adaptive_success_requires_current_image_and_independent_audit(run, inspection_task):
     result, asked, events, _ = run(
         [[fakes.python_call("robot.wait(1)")], [fakes.finish_call("success")],
          [fakes.python_call("robot.look('head')")], [fakes.finish_call("success")],
-         submit(candidate("obs-3-image-0")), submit(final_review("obs-3-image-0"))],
+         submit(candidate("obs-3-image-0")), submit(inspection_review("obs-3-image-0"))],
         "pos", research_max_requests=6,
     )
     assert "current raw camera" in str(asked[2][1])
@@ -533,9 +545,9 @@ def test_adaptive_interval_uses_executor_turns(run):
     assert result["research"]["proactive_attempts"] == 2
 
 
-def test_small_budget_skips_routine_review_but_can_finish(run):
+def test_small_budget_skips_routine_review_but_can_finish(run, inspection_task):
     replies = [[fakes.python_call("print(robot.state())")] for _ in range(6)]
-    replies += [[fakes.finish_call("success")], submit(candidate()), submit(final_review("obs-0-image-0"))]
+    replies += [[fakes.finish_call("success")], submit(candidate()), submit(inspection_review("obs-0-image-0"))]
     result, _, events, _ = run(replies, "pos", research_max_requests=9)
     assert result["finish"]["status"] == "success"
     stats = result["research"]
@@ -628,11 +640,11 @@ for plan in (robot.fast_grasp, robot.agp):
     assert result["research"]["maintenance_calls"] == 0
 
 
-def test_observation_pattern_is_review_input_not_completion_evidence(run):
+def test_observation_pattern_is_review_input_not_completion_evidence(run, inspection_task):
     result, asked, events, _ = run(
         [[fakes.python_call("robot.look('head')")] for _ in range(3)]
         + [submit(candidate()), submit(audit()), [fakes.finish_call("success")],
-           submit(candidate("obs-3-image-0")), submit(final_review("obs-3-image-0"))],
+           submit(candidate("obs-3-image-0")), submit(inspection_review("obs-3-image-0"))],
         "pos", research_max_requests=32,
     )
     assert result["finish"]["status"] == "success"
@@ -691,7 +703,7 @@ def test_long_episode_review_reserve_and_pacing():
 
 
 @pytest.fixture
-def synthetic_hold(scene_and_table, monkeypatch):
+def synthetic_hold(scene_and_table, monkeypatch):  # noqa: F811
     _, table = scene_and_table
     move = table.apply
 
@@ -702,9 +714,22 @@ def synthetic_hold(scene_and_table, monkeypatch):
     monkeypatch.setattr(table, "apply", synthetic_contact)
 
 
-def test_release_feedback_survives_retreat_and_requires_visible_outcome(run, synthetic_hold):
+def test_release_feedback_survives_retreat_and_requires_visible_outcome(run, synthetic_hold, scene_and_table, monkeypatch):  # noqa: F811
     """Exercise the real host, proxy, driver and image handoff with synthetic finger readings."""
     pytest.importorskip("openvlharness")
+    # Supply a visibly different outcome after release instead of reusing
+    # the unmodified initial rendering as proof of manipulation.
+    table = scene_and_table[1]
+    apply = table.apply
+
+    def release_on_table(action):
+        before = table.grip["left"]
+        apply(action)
+        if before <= .5 < table.grip["left"]:
+            x, y, z = table.boxes[0].center
+            table.boxes[0].center = (x + .01, y, z)
+
+    monkeypatch.setattr(table, "apply", release_on_table)
     result, asked, events, _ = run([
         [fakes.python_call("o = robot.measure('red block'); assert o.found")],
         [fakes.python_call("assert robot.fast_grasp(o); assert robot.gripper('left','close').holding")],

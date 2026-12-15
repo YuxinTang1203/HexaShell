@@ -13,8 +13,7 @@ from copy import deepcopy
 from math import dist, isfinite
 from types import SimpleNamespace
 
-from ..execution import grip_reports
-
+from ..execution import grip_reports, motion_parts
 
 _ADVICE = {
     "empty_grasp": ("observe", "Check target identity and pose after the empty report, including thin material."),
@@ -47,19 +46,6 @@ def _changed(old, new):
     # Small pose noise is expected. A half turn exchanges the two parallel jaws.
     turn = abs((new["yaw"] - old["yaw"] + 90) % 180 - 90)
     return dist(new["xyz"], old["xyz"]) >= .005 or turn >= 10
-
-
-def _failure(error, result):
-    if result.get("dropped") or error.startswith("Dropped:"):
-        return "dropped"
-    if result.get("ik_error") or error.startswith("NotExecuted:"):
-        return "unreachable_or_path"
-    if result.get("blocked") or result.get("refused") or error.startswith("Blocked:"):
-        return "blocked"
-    if error:
-        return "tool_error"
-    if result.get("reached") is False:
-        return "blocked"
 
 
 class AttemptTracker:
@@ -135,19 +121,21 @@ class AttemptTracker:
         if error and not ran and check and check.get("arm") in _ARMS:
             yield check["arm"], "execution_check", None
             return
-        arm = args.get("arm", result.get("arm"))
-        if arm not in _ARMS:
-            arm = None
-        arms = _ARMS if name == "both" and not error else (arm,)
-        grips = {side: (closing, held) for side, closing, held in grip_reports(
-            SimpleNamespace(tool=name, summary=result, kwargs=args, stateful=ran, error=error))}
-        for side in arms:
-            part = result.get(side) if name == "both" and not error else result
-            if part is None:
-                continue
-            failure = _failure(error, part)
+        call = SimpleNamespace(tool=name, summary=result, kwargs=args, stateful=ran, error=error)
+        grips = {side: (closing, held) for side, closing, held in grip_reports(call)}
+        if ran and name == "home":
+            # A return to home invalidates the pose of every arm sent home,
+            # even if only one side reported a loss.
+            if args.get("arm") in _ARMS:
+                self._poses.pop(args["arm"], None)
+            else:
+                self._poses.clear()
+        for side, part, failure in motion_parts(call):
+            if failure == "motion_shortfall":
+                failure = "blocked"
             moving_side = name == "both" and (side not in grips or part.get("release_report"))
-            if ran and (name in ("goto", "home") or moving_side):
+            moving_arm = name == "goto" and side == result.get("arm", args.get("arm"))
+            if ran and (moving_arm or moving_side):
                 angles = part.get("angles") or ()
                 pose = _pose(part.get("at"), angles[1] if len(angles) == 3 else None)
                 if side in _ARMS:
@@ -239,11 +227,16 @@ class AttemptTracker:
                         outcome, arm, pose = event, side, self._poses.get(side)
                     continue
                 identity = r.get("instance_id", instance_id)
-                if r["name"] == "both":
+                if r["name"] == "both" or (
+                    event == "dropped" and (r.get("summary") or {}).get("dropped_arms")
+                    and side != (r.get("kwargs") or {}).get("arm")
+                ):
                     # A shared focus is not evidence that both arms attempted the same instance.
                     identity = (r.get("arm_instances") or {}).get(side)
                 n, delta = self._attempt(goal, identity, side, event, contact, r.get("step", step))
                 # A hold on the other arm cannot cancel this arm's failed close.
+                if outcome == "dropped" and event != "dropped" and side != arm:
+                    continue
                 if outcome in _FAILURES and event not in _FAILURES and side != arm:
                     continue
                 outcome, arm, pose, target = event, side, contact, identity

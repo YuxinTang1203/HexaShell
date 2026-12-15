@@ -138,3 +138,50 @@ assert first['step'] == robot.object_memory(o)['review']['step']
     effects = [e for e in events if e["kind"] == "object_effect"]
     assert [(e["outcome"], e["instance_id"]) for e in effects] == [("holding", 1), ("holding", 1), ("release", 1)]
     assert effects[1]["continued"] and "continued" not in effects[2]
+
+
+def test_disputed_hold_revokes_release_attribution(setup):  # noqa: F811
+    setup.act("goto", setup.block.center, **DOWN)
+    setup.act("gripper", "close", effect="holding")
+    setup.contacts.disputed.add(1)
+    assert setup.contacts.reconcile() == {"left": "identity_conflict"}
+    assert setup.objects.query(1)["review"]["outcome"] == "unverified"
+    _, link = setup.act("gripper", "open", effect="release")
+    assert not link.get("instance_id")
+
+
+def test_ambiguous_transfer_does_not_credit_either_release(setup):  # noqa: F811
+    setup.act("goto", setup.block.center, **DOWN)
+    _, first = setup.act("gripper", "close", effect="holding")
+    assert first["instance_id"] == 1
+    # Inject a competing carrier at the receiving hand. The fixture only
+    # simulates one physical grasp, so test the association boundary directly.
+    setup.scene.carried["right"] = {1: np.eye(4)}
+    record = dict(name="gripper", kwargs=dict(arm="right"), summary={}, error=None, step=50)
+    links = setup.contacts.update(record, {"right": "holding"}, candidate=None,
+                                  focus=dict(instance_id=1, arm="right"))
+    assert setup.contacts.revoked == {"left": "other_arm_carry"}
+    assert links["right"]["instance_id"] is None
+    record.update(name="both", kwargs={})
+    released = setup.contacts.update(record, {"left": "release", "right": "release"},
+                                     candidate=None, focus={})
+    assert all(not link["instance_id"] for link in released.values())
+
+
+def test_disputed_close_cannot_seed_a_future_rebind(setup):  # noqa: F811
+    setup.act("goto", setup.block.center, **DOWN)
+    setup.contacts.disputed.add(1)
+    _, link = setup.act("gripper", "close", effect="holding")
+    assert link["basis"] == "identity_conflict"
+    assert not setup.contacts._unresolved
+
+
+def test_late_dispute_cancels_preexisting_anonymous_grip(setup):  # noqa: F811
+    from test_adaptive_rebind import conflicting_close, held_row
+
+    assert conflicting_close(setup, "stale")["instance_id"] is None
+    assert setup.contacts._unresolved["left"]["instance_id"] == 1
+    setup.contacts.disputed.add(1)
+    setup.contacts.reconcile()
+    setup.contacts.disputed.clear()
+    assert not setup.contacts.rebind(held_row(setup))

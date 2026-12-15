@@ -208,7 +208,8 @@ class Gateway:
                     raise GatewayError(f"the gateway account stayed out of credit for "
                                        f"{time.monotonic() - broke_since:.0f}s: {problem}", "failing", status)
                 pause = _pause(BILLING_PAUSE, broke)
-            elif status in TRANSIENT or status >= 500 or _unexplained(status, problem):
+            elif (status in TRANSIENT or status >= 500 or _unexplained(status, problem)
+                  or _media_timeout(status, problem)):
                 failures += 1
                 failing_since = failing_since or t0
                 if failures > self.retries or time.monotonic() - failing_since > TRANSIENT_WAIT:
@@ -277,6 +278,19 @@ class Gateway:
             if left <= 0:
                 return
             time.sleep(min(1.0, left))
+
+
+def _media_timeout(status: int, problem: str | None) -> bool:
+    """The campus gateway reports a transient image transfer timeout as HTTP 400."""
+    if status != 400 or not problem:
+        return False
+    try:
+        payload = json.loads(problem)
+    except ValueError:
+        return False
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return (isinstance(error, dict) and error.get("code") == "invalid_parameter_error"
+            and error.get("message") == "Download multimodal file timed out")
 
 
 def _unexplained(status: int, problem: str | None) -> bool:

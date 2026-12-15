@@ -242,15 +242,14 @@ class Episode:
             if s.api != "openai":
                 raise ValueError("qwen_no_thinking requires the OpenAI-compatible API")
             self.gateway.qwen_seed = 1700 + int(session.info.get("eval_seed") or 0)
-        from ..research import modules
+        from ..research import modules, request_limit
         selected = modules(s.research)
         dispatch = session.dispatch
-        if s.paired_request_limit < 0:
-            raise ValueError("paired_request_limit cannot be negative")
-        if s.paired_request_limit and not selected:
+        cap = request_limit(s.paired_request_limit, s.research_max_requests, enabled=bool(selected))
+        if cap and not selected:
             self.native_attempts = 0
             def admit_native():
-                if self.native_attempts >= s.paired_request_limit:
+                if self.native_attempts >= cap:
                     raise GatewayError("Paired request cap reached", "request_limit")
                 self.native_attempts += 1
             self.gateway.before_attempt = admit_native

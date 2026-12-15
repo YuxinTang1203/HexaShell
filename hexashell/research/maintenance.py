@@ -14,6 +14,7 @@ import re
 import time
 
 from ..runtime.llm import GatewayError
+from . import request_limit
 
 _EFFECT_REVIEWS = frozenset({"placement_check", "lift_mismatch", "effect_mismatch", "dropped", "empty_grasp",
                              "blocked", "blocked_descent", "missing_descent"})
@@ -255,7 +256,7 @@ class Maintenance:
         self.pos = pos
         self.log = episode.rec.event
         s = episode.s
-        self.limit = getattr(s, "paired_request_limit", 0) or s.research_max_requests
+        self.limit = request_limit(getattr(s, "paired_request_limit", 0), s.research_max_requests, enabled=True)
         self.minimal = minimal
         self.adaptive = bool(pos and not minimal and getattr(s, "pos_adaptive", False))
         self.proactive_attempts = 0
@@ -276,9 +277,8 @@ class Maintenance:
             0 <= s.pos_budget_fraction <= 1
             and math.isfinite(s.pos_stage_s)
             and s.pos_stage_s >= 0
-            and self.limit >= 0
         ):
-            raise ValueError("Invalid PoS budget fraction, stage duration or research request limit")
+            raise ValueError("Invalid PoS budget fraction or stage duration")
         if self.adaptive and self.limit:
             # Reserve a belief + independent review for explicit completion.
             # A review replays many observations. Keep short runs unchanged,
@@ -485,7 +485,7 @@ class Maintenance:
         return min(self.stage_limit, remaining * 2 / 3)
 
     def _ask(self, *, role, prompt, payload, images=()):
-        follow = {"pos_belief": 1, "pos_repair": 1, "pos_sentinel": 0}[role]
+        follow = self.pos.maintenance_requirements()["role_followup_calls"][role]
         ep = self.ep
         now = time.monotonic()
         timeout = self._timeout(role, self.until - now)

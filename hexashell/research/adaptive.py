@@ -5,66 +5,19 @@ from __future__ import annotations
 import math
 import sys
 from collections import Counter
-from types import SimpleNamespace
 
 from ..kernel.host import CallFailed
-from .execution import grip_reports
+from . import adaptive_guidance as guidance
+from .adaptive_carry import CarryState
+from .adaptive_guidance import geometry_summary
+from .adaptive_guidance import guide as guide
 from .guard import ActionGuard
 from .operation import Operations
 from .recovery import load_policy
 from .recovery_check import check_key, route_check, select_check
 from .routing import route
 
-def guide(selected):
-    context = "POS_CONTEXT.adaptive" if "pos" in selected else "ADAPTIVE_CONTEXT.adaptive"
-    lines = [
-        f"Read {context} for the next check and o.guidance for a measurement-time snapshot.",
-        "robot.operation() gives current intent, arm, phase, latest result and recovery. "
-        "Use robot.operation(arm) for separate hands. After refreshing a Thing read the new revision. "
-        "When waypoint exists inspect clearance and preview with robot.goto(**waypoint['preview'], dry_run=True). "
-        "Never repeat a completed leg blindly. Check the current operation again after any action.",
-        "When next.check is present run robot.check_recovery() first. It only looks, remeasures or "
-        "dry-runs one leg. Inspect the returned operation and evidence. A new association may differ "
-        "from the intended target. After release select the next target with robot.focus(o).",
-        "Read robot.action_status(arm) after a move or grip, even within one cell. Check actual arrival. "
-        "For robot.measure use a Thing object, not a numeric ID. For pixel selection pass (camera, (x,y)) as one target.",
-        "Only use current data. robot.focus(o, arm='left') records intent. robot.focus() clears it.",
-        "Check actual arrival before closing. A pregrasp is above contact. Inspect the gap and descend "
-        "if clear. A missed descent or severe obstruction may raise Blocked. Inspect before retrying.",
-        "A partial opening is not a close. Check the grip report and verify object motion in fresh raw views. "
-        "Grip reports, plans and pose changes cannot certify an outcome.",
-        "robot.reobserve(o.id) MOVES an empty wrist to a suggested view and remeasures on arrival.",
-    ]
-    if "openvl" in selected:
-        lines += [
-            "effect reports evidence, never completion. After a short lift remeasure the same ID. "
-            "After release compare clear views of that ID before and after withdrawal.",
-            "Use robot.remeasure(o.id) after motion. A Thing ID is not an index into robot.things.",
-            "robot.object_memory(o) shows evidence. identity_evidence lists possible same views or parts. "
-            "Check masks before choosing. A tentative link or visual_follow does not confirm identity.",
-        ]
-    if "gaph" in selected:
-        lines += [
-            "Start from the current robot.measure result o. Check its masks, identity, views and warning. "
-            "GAPH reuses this Thing. robot.fast_grasp(o) returns an optional editable grip or None. "
-            "robot.agp(o) opens its calibrated masks even without Fast. Inspect w=robot.agp(o), "
-            "w.pixels(cam) in (row,col) and w.grip_section(xyz=point, yaw=angle) for projected width only. "
-            "At pitch=90 and roll=0 the fingers close along world X for yaw=0, Y for yaw=90. "
-            "Reopen after a new measurement. Recheck after motion.",
-            "For a clear multiview grasp, choose Thing o and call m=robot.approach(o) or robot.approach(o.id, arm=side). "
-            "This MOVES the empty hand using the live ranked plan. It previews and verifies each native goto "
-            "through contact and stops on mismatch. It never closes. Inspect m and use robot.gripper(m.arm, 'close') "
-            "only if aligned. A partial opening will not grasp. Use explicit goto for a custom path.",
-            "Use operation.waypoint for the current leg only. A refreshed contact can skip a confirmed "
-            "pregrasp. Inspect arrival.plan_check for deviations before closing.",
-            "geometry.best has editable waypoints. Check arrival at BOTH pregrasp and contact before closing.",
-            "For a known vertical rise set robot.focus(o, lift_m=rise_in_metres) to recheck from the actual "
-            "trial pose. For relative geometry use robot.focus(o, reference=base, operation='stack').",
-        ]
-    return "\n".join(lines)
-
-
-OPS = ("grasp", "stack", "place", "align", "compare_size")
+OPS = ("grasp", "stack", "place", "align", "compare_size", "contain", "verify_placement")
 
 
 def lift_check(obj, close, now):
@@ -82,26 +35,11 @@ def lift_check(obj, close, now):
                 scope="Displacement comparison only. Inspect identity, rotation and occlusion.")
 
 
-def geometry_summary(value):
-    """Keep calibration arrays and complete candidate lists out of recurring model context."""
-    keys = ("status", "operation", "arm", "instance_id", "reference_id", "step", "seq", "reason",
-            "uncertainty_m", "alignment_error_m", "support_gap_m", "overlap_fraction",
-            "support_consistent", "size_order", "metric", "placement_center_xyz", "offset_xy_m",
-            "last_contact_check", "box_width_m", "open_gap_m", "section", "lift_m", "lift_source",
-            "local_geometry", "arms_checked", "revision_mode", "revision_check", "resume_contact", "rejections", "axis_correction_deg", "contact_floor_m", "estimated_top_m")
-    out = {k: value[k] for k in keys if k in value}
-    if value.get("status") == "estimated" and value.get("candidates"):
-        best = value["candidates"][0]
-        out["best"] = {k: best[k] for k in ("pregrasp", "contact", "min_side_margin_m",
-                                          "projected_width_m", "previous_failures", "trial_lift",
-                                          "lift", "lift_status", "lift_reason", "tilt_preview") if k in best}
-    return out
-
-
 class Adaptive:
     def __init__(self, research):
         self.host = research.ep.session.host
         self.visual, self.pos, self.gaph = research.visual, research.pos, research.gaph
+        self.center_enabled = "no_agp" not in getattr(research, "selected", ())
         self.lift_m = None
         self.log = research.log
         self.effects = None
@@ -120,15 +58,19 @@ class Adaptive:
         self.guard = ActionGuard(self.host, self.log)
         self.operations = Operations(self.log)
         self.last_check = None
-        self.incremental = None
+        self.incremental = self.grasp_review = None
         if self.gaph:
             from .gaph.incremental import IncrementalGrasp
+            from .gaph.native import NativeGraspReview
+            self.gaph.center_advice = self.center_enabled and bool(self.visual)
             self.incremental = IncrementalGrasp()
+            self.grasp_review = NativeGraspReview(self.gaph, self.log)
         self.attempts = None
         self.raw_view = False
         if self.pos:
             from .pos.attempts import AttemptTracker
             self.pos.effect_review = True
+            self.pos.external_attempts = True
             self.attempts = AttemptTracker()
         self.agp_version = None
         self.workspace_version = None
@@ -138,11 +80,9 @@ class Adaptive:
             self.gaph.failure_history = self.attempts.failures
         self.focus = {}
         self.candidate = None
-        self.partial_opening = None
-        self.loaded = {}
-        self.close_points = {}
+        self.disputed_observation = None
+        self.carry = CarryState(self.host)
         self.continuation = None
-        self.pending = {}
         self.counts = Counter()
         self.choice = self.new_info = False
         self.multiple = False
@@ -152,6 +92,10 @@ class Adaptive:
         self.latest_review = None
         self.policy = load_policy(research.ep.s.recovery_policy if self.pos else None)
         self.log(dict(kind="adaptive_policy", enabled=self.policy.enabled, reason=self.policy.reason))
+
+    @property
+    def loaded(self):
+        return self.carry.loaded
 
     def dispatch(self, name, args, kwargs):
         target, = args
@@ -174,7 +118,7 @@ class Adaptive:
                     and self.operations.active and self.operations.active["phase"] == "measured"):
                 obj = self.objects.query(self._target())
                 obs = self.objects.suggest(self._target(), gap="task")
-                self._geometry_stage(obj, obs, {}, None, self.pending)
+                self._geometry_stage(obj, obs, {}, None, self.carry.pending)
             return self.operations.view(target) or {}
         if name == "adaptive_status":
             if target not in ("left", "right"):
@@ -204,6 +148,8 @@ class Adaptive:
             for identity in (target, ref):
                 if identity is not None and self.objects.query(identity)["status"] == "unknown":
                     raise ValueError("Use a measured Thing.id")
+        if self.grasp_review:
+            self.grasp_review.clear(clear_measurements=target is None)
         self.latest_review = None
         self.wrist_view = self.continuation = None
         if self.contacts and (target != self.focus.get("instance_id") or arm != self.focus.get("arm") or not target):
@@ -213,6 +159,7 @@ class Adaptive:
         if rise is not None:
             self.focus["lift_m"] = rise
         self.candidate = None
+        self.disputed_observation = None
         self.multiple = False
         self.geometry = None
         if self.incremental:
@@ -221,6 +168,13 @@ class Adaptive:
         if target:
             obj = self.objects.query(target)
             if obj["current"]:
+                if self.grasp_review and target not in self.grasp_review.current and op == "grasp":
+                    try:
+                        thing = self.gaph._current(target)
+                    except ValueError:
+                        pass
+                    else:
+                        self.grasp_review.observe(thing, obj)
                 self.operations.measured(obj)
             if ref:
                 base = self.objects.query(ref)
@@ -241,10 +195,10 @@ class Adaptive:
         comparison = obj.get("comparison")
         event = obj.get("review") or {}
         arm = event.get("arm")
-        if (comparison and event.get("outcome") == "holding" and arm in self.close_points
+        if (comparison and event.get("outcome") == "holding" and arm in self.carry.close_points
                 and self.loaded.get(arm) == target and obj["step"] > event["step"]):
             at = self.host._state().arms[arm].at
-            obj["lift_check"] = lift_check(obj, self.close_points[arm], at)
+            obj["lift_check"] = lift_check(obj, self.carry.close_points[arm], at)
             if self.held_pose:
                 obj["lift_check"] = self.held_pose.check_lift(arm, obj["lift_check"])
         return obj
@@ -261,11 +215,7 @@ class Adaptive:
         for arm, reason in revoked.items():
             if self.held_pose:
                 self.held_pose.revoke(arm, reason)
-            identity = self.loaded.pop(arm, None)
-            if self.host.driver.holding(arm) is True:
-                self.loaded[arm] = None
-            self.close_points.pop(arm, None)
-            self.pending.pop(arm, None)
+            identity = self.carry.revoke(arm)
             self.effects.retire(arm)
             self.operations.revoke(arm, self.host.snap.step, holding=arm in self.loaded)
             self.continuation = None
@@ -277,12 +227,8 @@ class Adaptive:
         for arm, link in self.contacts.rebind(row).items():
             if self.held_pose:
                 self.held_pose.rebind(arm, link)
-            identity = link["instance_id"]
-            self.loaded[arm] = identity
-            self.close_points[arm] = self.host._state().arms[arm].at
-            event = dict(link, arm=arm, step=step, outcome="holding")
-            self.pending[arm] = event
-            self.effects.begin(event, self.close_points[arm])
+            event = self.carry.rebind(arm, link, step)
+            self.effects.begin(event, self.carry.close_points[arm])
             self.operations.rebound(arm, link, step)
             self.counts["reassociations"] += 1
             self.log(dict(kind="adaptive_reassociated", **event))
@@ -291,8 +237,15 @@ class Adaptive:
         self.continuation = None
         source = self.visual.measurement_source(thing) if self.visual else {}
         if self.contacts:
+            if source.get("identity_conflict"):
+                self.contacts.disputed.add(thing.id)
+                self.contacts.clear_approach()
+            elif current and thing.found:
+                self.contacts.disputed.discard(thing.id)
             self._revoke(self.contacts.reconcile())
         row = self.objects.observe(thing, current=current, source=source)
+        if self.grasp_review:
+            self.grasp_review.observe(thing, row)
         if self.held_pose:
             self.held_pose.observe(thing, row)
         if self.effects and row["current"]:
@@ -304,6 +257,7 @@ class Adaptive:
             if implicit or thing.id in (self._target(), self.focus.get("reference")):
                 self.new_info |= row["new_info"]
         if implicit:
+            self.disputed_observation = thing.id if source.get("identity_conflict") else None
             self.candidate = self.objects.single_candidate(row)
             self.multiple = row["current"] and not self.candidate
             self.geometry = None
@@ -350,7 +304,7 @@ class Adaptive:
                 info["operation"] = self.operations.view()
             return info
         obs = self.objects.suggest(target, gap=(self.pos._decision().get("reviewed_question") if self.pos else None) or "task")
-        skip = self._geometry_stage(row, obs, {}, None, self.pending, at_pregrasp=resume)
+        skip = self._geometry_stage(row, obs, {}, None, self.carry.pending, at_pregrasp=resume)
         if skip:
             info["geometry_skip"] = skip
         else:
@@ -398,16 +352,18 @@ class Adaptive:
                 intent = {}
         if "PerceptionChoiceRequired" in (record["error"] or ""):
             self.choice = True
-        if name == "find" or (record["error"] and name in ("measure", "openvl_remeasure", "openvl_locate_candidate")):
+        localization_failed = record["error"] and name in ("measure", "openvl_remeasure", "openvl_locate_candidate")
+        if name == "find" or localization_failed:
             self.cancel_candidate()
-        if not self.loaded and record["error"] and name in ("measure", "openvl_remeasure", "openvl_locate_candidate"):
+        if not self.loaded and localization_failed:
             self.operations.failure("localization", step=step)
-        if name == "gaph_fast" and summary.get("suggestion") and self._target():
-            if str(record["kwargs"]["instance_id"]) == str(self._target()):
-                plan = summary["suggestion"]
-                if self.focus.get("arm") in (None, plan["contact"]["arm"]):
-                    self.operations.proposed(dict(instance_id=self._target(), best=plan), source="fast")
-                    self.incremental.clear()
+        if name == "gaph_fast" and summary.get("suggestion"):
+            fast_target = self._target()
+            plan = summary["suggestion"]
+            if (fast_target and str(record["kwargs"]["instance_id"]) == str(fast_target)
+                    and self.focus.get("arm") in (None, plan["contact"]["arm"])):
+                self.operations.proposed(dict(instance_id=fast_target, best=plan), source="fast")
+                self.incremental.clear()
         if name == "gaph_agp" and not record["error"]:
             self.workspace_used(record["kwargs"]["instance_id"])
         if name == "gaph_query" and not record["error"]:
@@ -419,6 +375,8 @@ class Adaptive:
                 self.operations.proposed(self.geometry)
                 self.incremental.clear()
         self.operations.action(record, self.guard.context(), step)
+        if self.held_pose:
+            center = self.held_pose.track_center(self.operations.active, record, step)
         active = self.operations.active
         if (active and not record["stateful"] and not record["kwargs"].get("dry_run")
                 and name in ("goto", "both", "gripper")
@@ -426,9 +384,9 @@ class Adaptive:
             # A rejected call does not change the scene, but invalidates this route.
             self.geometry = None
             self.guard.cancel_approach()
-        if self.incremental and (record["stateful"] or record["error"] and name in ("goto", "both", "gripper")):
-            if not self.operations.pregrasp:
-                self.incremental.clear()
+        if (self.incremental and (record["stateful"] or record["error"] and name in ("goto", "both", "gripper"))
+                and not self.operations.pregrasp):
+            self.incremental.clear()
         if not record["stateful"]:
             return
         self.geometry = None
@@ -439,23 +397,7 @@ class Adaptive:
         if name == "gripper" and arm in ("left", "right"):
             state = self.host._state().arms[arm]
             record["kwargs"].update(xyz=state.at, yaw=state.angles[1])
-        outcomes = {}
-        if name != "both" and ((record["error"] or "").startswith("Dropped:") or summary.get("dropped")):
-            for side in ([arm] if arm in ("left", "right") else list(self.loaded)):
-                outcomes[side] = "dropped"
-        if name == "both":
-            for side in ("left", "right"):
-                if (summary.get(side) or {}).get("dropped"):
-                    outcomes[side] = "dropped"
-        for side, close, held in grip_reports(SimpleNamespace(tool=name, **record)):
-            if self.partial_opening and self.partial_opening["arm"] == side:
-                self.partial_opening = None
-            if close and held is not None:
-                outcomes[side] = "holding" if held else "empty_grasp"
-            elif not close and held is False and side in self.loaded:
-                outcomes[side] = "release"
-            elif not close and held is False and name == "gripper" and summary.get("goal", 1) < 1:
-                self.partial_opening = dict(arm=side, goal=summary["goal"], opening=summary.get("opening"))
+        outcomes = self.carry.outcomes(record)
         self.wrist_view = None
         self.continuation = None
         if self.contacts:
@@ -463,17 +405,7 @@ class Adaptive:
                                          multiple=self.multiple or bool(self.loaded) or bool(self.focus and not intent))
             self._revoke(self.contacts.revoked)
         else:
-            # The native driver retains its ordinary carry bookkeeping. Do not
-            # reconstruct visual history or assign identities from recency.
-            links = {}
-            for side, effect in outcomes.items():
-                carried = self.host.scene.carried.get(side, {})
-                identity = next(iter(carried)) if effect == "holding" and len(carried) == 1 else None
-                if effect in ("release", "dropped"):
-                    identity = self.loaded.get(side)
-                links[side] = dict(instance_id=identity, provisional=identity is not None, basis="native_only")
-                if effect == "holding" and side in self.loaded and self.loaded[side] == identity:
-                    links[side]["continued"] = True
+            links = self.carry.native_links(outcomes)
         if self.contacts and self.contacts.follow:
             self.effects.follow(step, {a: e for a, e in self.contacts.follow.items()
                                        if a not in outcomes and e["seq"] == self.host.snap.seq})
@@ -492,49 +424,29 @@ class Adaptive:
                 # never an intent for the next grip or for the free hand.
                 self.candidate = None
                 self.multiple = False
-                self.loaded[side] = identity
-                if not link.get("continued"):
-                    self.close_points[side] = self.host._state().arms[side].at
-            else:
-                self.loaded.pop(side, None)
-                self.close_points.pop(side, None)
-            if name == "both":
+            event = self.carry.apply(side, effect, link, step, intent=intent, paired=name == "both",
+                                     simultaneous=len(outcomes) > 1)
+            if name == "both" or summary.get("dropped_arms"):
                 record.setdefault("arm_instances", {})[side] = identity
             if side == arm:
                 record["instance_id"] = identity
             self.objects.motion(step=step, arm=side, outcome=effect, instance_id=identity, association=link)
             summary.setdefault("associations", {})[side] = link
             if not link.get("continued"):
-                self.pending.pop(side, None)
-            event = dict(arm=side, instance_id=identity, outcome=effect, step=step,
-                         basis=link["basis"], provisional=link["provisional"])
-            if len(outcomes) > 1:
-                event["simultaneous"] = True
-            for key in ("possible_part_of", "native_carrier_id", "measurement_id", "continued",
-                        "intended_instance_id", "close_step"):
-                if key in link:
-                    event[key] = link[key]
-            if effect == "holding" and link["basis"] == "rebound_carry" and not link.get("continued"):
-                self.counts["reassociations"] += 1
-            if (effect == "holding" and identity is None and intent and not link.get("continued")
-                    and (intent.get("arm") == side or name != "both" and not intent.get("arm"))):
-                event["intended_instance_id"] = intent["instance_id"]
-            if identity is None and effect == "holding":
-                # Expose ambiguous native hints separately from the identity used for learning.
-                event["unverified_carry_ids"] = list(self.host.scene.carried.get(side, {}))[:4]
-            if not link.get("continued"):
-                if effect != "empty_grasp":
-                    self.pending[side] = event
+                if effect == "holding" and link["basis"] == "rebound_carry":
+                    self.counts["reassociations"] += 1
                 if self.effects:
                     self.effects.begin(event, self.host._state().arms[side].at)
             event["operation_id"] = self.operations.effect(event)
             self.counts[effect] += 1
             self.log(dict(kind="object_effect", **event))
         if self.held_pose:
-            self.held_pose.after(record, outcomes, links, follow=self.contacts.follow)
+            self.held_pose.after(record, outcomes, links, follow=self.contacts.follow, center=center)
 
     def cancel_candidate(self):
         self.guard.cancel_approach()
+        if self.grasp_review:
+            self.grasp_review.clear()
         if self.incremental:
             self.incremental.clear()
         if not self.focus and not self.loaded:
@@ -588,6 +500,7 @@ class Adaptive:
                                        instance_id=target,
                                        evidence={"info": self.new_info, "views": views}, error=error)
         self.new_info = False
+        self.pos.observe_attempt(records, attempt, views, reference=self.focus.get("reference"))
         self.log(dict(kind="adaptive_attempt", sequence=self.pos.sequence, attempt=attempt))
 
     def review(self, revision):
@@ -650,6 +563,7 @@ class Adaptive:
                 self.incremental.clear()
                 self.geometry = dict(status="needs_observation", reason=exc.text[:140], operation=operation, instance_id=target)
             else:
+                self.grasp_review.remember(value)
                 self.geometry = geometry_summary(value)
                 if operation == "grasp" and self.geometry.get("best"):
                     snapshot = dict(self.geometry, best=value["candidates"][0])
@@ -674,43 +588,10 @@ class Adaptive:
             from .gaph.query import held_lift
 
             state = self.host._state().arms[arm]
-            value = held_lift(self.host.driver, arm, state, self.close_points[arm], self.lift_m)
+            value = held_lift(self.host.driver, arm, state, self.carry.close_points[arm], self.lift_m)
             self.continuation = dict(value, instance_id=identity, arm=arm, step=self.host.snap.step)
             self.log(dict(kind="adaptive_held_lift", **self.continuation))
         return self.continuation
-
-    def _choices(self):
-        """Join current public Thing measurements to their own evidence, without choosing a target."""
-        snap = self.host.snap
-        if snap.pictures_behind:
-            return []
-        things = {t.id: t for t in self.host.scene.things()}
-        choices = []
-        for row in self.objects.query()["objects"]:
-            identity = row["instance_id"]
-            thing = things.get(identity)
-            if (not row["current"] or not row["source"].get("measurement_id") or not thing or not thing.found
-                    or (thing.step, thing.seq) != (snap.step, snap.seq)
-                    or any(m.seq != snap.seq for m in thing.masks.values())):
-                continue
-            choice = dict(instance_id=identity, label=row["label"], measurement_id=row["source"]["measurement_id"],
-                          views=len(set(thing.views)), identity_evidence=row.get("identity_evidence", {}))
-            if thing.warning:
-                choice["warning"] = thing.warning[:180]
-            elif choice["views"] >= 2 and thing.center_xyz and all(map(math.isfinite, thing.center_xyz)):
-                choice["center_xyz"] = [round(v, 4) for v in thing.center_xyz]
-                if thing.size and all(map(math.isfinite, thing.size)):
-                    choice["size"] = [round(v, 4) for v in thing.size]
-                for key in ("top", "grip_yaw", "err_mm"):
-                    value = getattr(thing, key)
-                    if value is not None and math.isfinite(value):
-                        choice[key] = round(value, 4 if key == "top" else 2)
-            if self.pos and (record := self.pos.current_measurements.get(identity)):
-                if (record["motion_epoch"] == self.pos.motion_epoch and record["evidence_id"] in self.pos.evidence
-                        and record.get("step") == thing.step):
-                    choice.update(evidence_id=record["evidence_id"], call=record["call"])
-            choices.append(choice)
-        return sorted(choices, key=lambda c: c["instance_id"])[:6]
 
     def decision(self, checks, budget_low):
         attempt = self.attempts.context() if self.attempts else {}
@@ -721,17 +602,8 @@ class Adaptive:
         obs = self.objects.suggest(target, gap=question or "task") if target else {}
         ref = self.focus.get("reference")
         release = next((r for r in checks if r["phase"] == "need_view"), checks[0] if checks else None)
-        event = next((p for p in self.pending.values() if p["outcome"] == "dropped"), None)
-        if not event:
-            event = next(iter(self.pending.values()), {})
         raw = self.pos.has_current_image() if self.pos else self.raw_view
-        pending = event.get("outcome") if not raw else None
-        # A tilted/occluded image can leave the hold reminder pending after
-        # a physical trial. Never prescribe repeated lifts with unknown identity.
-        if pending == "holding" and event["arm"] in self.close_points:
-            arm = event["arm"]
-            if self.host._state().arms[arm].at[2] - self.close_points[arm][2] >= .01:
-                pending = "lifted_unverified"
+        pending = self.carry.reminder(raw)
         if target and attempt.get("instance_id") not in (None, target):
             attempt = {}
         skipped = self._geometry_stage(obj, obs, attempt, release, pending)
@@ -760,7 +632,7 @@ class Adaptive:
             data["geometry_skip"] = skipped
         if (skipped == "no_unique_target" and self.multiple and not self.loaded
                 and decision["reason"] in ("native", "knowledge_gap")):
-            choices = self._choices()
+            choices = guidance.current_choices(self.host, self.objects, self.pos)
             if len(choices) > 1:
                 data["choices"] = choices
                 decision.update(mode="observe", reason="multiple_instances",
@@ -774,35 +646,37 @@ class Adaptive:
             if missing_hold and decision["reason"] in ("verify_lift", "test_lift", "native", "verify_displacement"):
                 decision.update(mode="verify", reason="verify_hold", advice=obs["reason"])
             if held:
-                data["held_lift"] = held
-                if held["status"] == "preview":
-                    decision.update(mode="verify", reason="held_lift",
-                                    advice="Check that the object follows. If stable, inspect the fixed-wrist "
-                                           "continuation from the actual pose and preview before moving.")
-                elif held.get("tilt_preview"):
-                    decision.update(mode="verify", reason="inspect_tilt",
-                                    advice="Fixed wrist failed. Check identity, slip, tilt tolerance and obstacles. "
-                                           "Only for a stable tilt-safe object, dry-run held_lift.tilt_preview first.")
-                elif held["status"] == "no_fixed_wrist_path":
-                    decision.update(mode="repair", reason="carry_path",
-                                    advice="No tested fixed-wrist continuation. Preview a changed approach "
-                                           "from the actual pose. Keep the grip and check for slip.")
-                elif held["status"] == "verify_displacement":
-                    decision.update(mode="verify", reason="object_displacement",
-                                    advice="Jaw height alone is insufficient. Verify object displacement and grip.")
+                guidance.add_held_lift(data, held)
             if self.loaded and decision["reason"] in ("change_view", "remeasure", "native"):
                 decision.update(mode="verify", reason="verify_hold",
                                 advice="Check identity and slip in a raw view. Keep the grip while planning transport.")
         if self.candidate and not self.choice:
             data["candidate"] = dict(self.candidate, current=obj["current"])
-        if self.partial_opening:
-            data["partial_opening"] = dict(self.partial_opening,
+        disputed = self.contacts.disputed if self.contacts else ()
+        for identity in (target, ref, self.disputed_observation if not target else None):
+            if identity not in disputed:
+                continue
+            source = self.read_object(identity).get("source", {})
+            data["identity_check"] = dict(source.get("identity_check", {}), instance_id=identity,
+                                          measurement_id=source.get("measurement_id"))
+            if (not (release or pending or self.choice or self.loaded or decision.get("check"))
+                    and decision["reason"] != "lift_mismatch"):
+                decision.update(mode="observe", reason="identity",
+                                advice=f"Check Thing#{identity} against fresh views. Search by description with "
+                                       "robot.measure(text) or select a numbered mask. Verify the result "
+                                       "and update the target or reference if its ID changed.")
+            break
+        if self.carry.partial_opening:
+            data["partial_opening"] = dict(self.carry.partial_opening,
                 advice="This is an opening, not a closed grip or an empty grasp. Check alignment before a close.")
         if self.geometry and not self.choice:
             data["geometry"] = self.geometry
         if obj:
             keys = ("status", "version", "comparison", "warning", "lift_check", "identity_evidence") if obj["current"] else ("status", "version")
             data["object"] = {key: obj.get(key) for key in keys}
+            check = obj.get("source", {}).get("identity_check") or {}
+            if check.get("status") == "unverified":
+                data["object"]["identity_check"] = dict(status="unverified", reason=check["reason"])
         if (self.wrist_view and obj.get("current")
                 and (not self.gaph or (self.geometry or {}).get("status") == "needs_observation")):
             data["wrist_view"] = self.wrist_view
@@ -815,50 +689,19 @@ class Adaptive:
                 data["visual_follow"] = current_follow
         arrival = self.guard.context()
         if arrival:
-            data["arrival"] = arrival
-            stopped = [a for a, item in arrival.items() if item["close_blocked"]]
-            if stopped and not (release or pending or self.choice or self.loaded):
-                decision.update(mode="repair", reason="blocked_descent",
-                                advice=f"Inspect the obstruction and reposition {', '.join(stopped)} before closing.",
-                                request_review=not budget_low and attempt.get("failures", 0) >= 2)
-                missed = [a for a in stopped if arrival[a].get("approach", {}).get("missing_descent")]
-                if missed and len(missed) == len(stopped):
-                    decision.update(reason="missing_descent", advice=arrival[missed[0]]["approach"]["advice"])
+            guidance.add_arrival(data, arrival, budget_low=budget_low,
+                                 can_reposition=not (release or pending or self.choice or self.loaded))
         if not self.visual and "robot.remeasure(o.id)" in (decision.get("advice") or ""):
             decision["advice"] = decision["advice"].replace("robot.remeasure(o.id)", "robot.measure(o)")
         if self.effects:
-            evidence = self.effects.context(self.host.snap.step)
-            if evidence:
-                data["effects"] = evidence
-            if (len(self.loaded) == 1 and obj.get("status") != "missing"
-                    and decision["reason"] in ("verify_hold", "test_lift", "verify_displacement")
-                    and not self.choice and not release):
-                side = next(iter(self.loaded))
-                check = evidence.get(side, {})
-                if check.get("status") == "consistent" and check["outcome"] == "holding":
-                    decision.update(mode="act", reason="motion_consistent", request_review=False,
-                                    advice=f"Motion agrees with the {side} grip. Check clearance and identity "
-                                           "before continuing. Do not infer completion.")
-            if (not self.choice and any(e["status"] == "inconsistent" for e in evidence.values())
-                    and decision["reason"] not in ("blocked_descent", "missing_descent", "dropped", "lift_mismatch")):
-                data.pop("held_lift", None)
-                decision.update(mode="verify", reason="effect_mismatch", request_review=not budget_low,
-                                advice="Observed displacement disagrees. Recheck identity, grasp and support in current views.")
-        operation = self.operations.view()
-        if operation:
-            data["operation"] = operation
-            if (operation.get("waypoint") and operation["phase"] == "pregrasp"
-                    and decision["reason"] in ("ranked_grasp","remeasure","native","missing_descent")):
-                decision["advice"] = "Pregrasp reached. Check clearance and preview operation.waypoint for contact before closing."
-        other = {arm: self.operations.view(arm) for arm,row in self.operations.arms.items()
-                 if row is not self.operations.active}
-        if other:
-            data["arm_operations"] = other
+            guidance.add_effects(data, self.effects.context(self.host.snap.step), self.loaded,
+                                 choice=self.choice, release=release, budget_low=budget_low)
+        guidance.add_operations(data, self.operations)
         check = self._recovery_check()
         if not check or check.get("source") != "execution_gate":
             route_check(data, check, self.last_check)
-        if self.pending:
-            data["unverified_reports"] = list(self.pending.values())
+        if self.carry.pending:
+            data["unverified_reports"] = list(self.carry.pending.values())
         if self.latest_review and self.latest_review["epoch"] == self.pos.motion_epoch:
             data["review"] = self.latest_review
         if (decision["mode"] in ("observe", "repair", "compute") and not self.choice and not pending
@@ -869,11 +712,7 @@ class Adaptive:
         return data
 
     def delivered(self):
-        self.partial_opening = None
-        # Showing a view retires a reminder only. It does not establish the effect.
-        raw = self.pos.has_current_image() if self.pos else self.raw_view
-        if raw:
-            self.pending.clear()
+        self.carry.delivered(self.pos.has_current_image() if self.pos else self.raw_view)
 
     def report(self):
         return dict(guard=self.guard.report(), policy_enabled=self.policy.enabled,

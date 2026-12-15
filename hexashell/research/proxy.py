@@ -15,8 +15,9 @@ def extend(base, modules):
         from .openvl.proxy import OpenVLMixin
         mixins.append(OpenVLMixin)
     if "gaph" in modules:
-        from .gaph.proxy import GaphMixin, MinimalGaphMixin
-        mixins.append(MinimalGaphMixin if "minimal" in modules else GaphMixin)
+        from .gaph.proxy import GaphMixin, MinimalGaphMixin, TaskMixin
+        extended = TaskMixin if "no_agp" in modules else GaphMixin
+        mixins.append(MinimalGaphMixin if "minimal" in modules else extended)
     return type("Robot", (*mixins, base), {"__doc__": base.__doc__}) if mixins else base
 
 
@@ -103,9 +104,11 @@ class AdaptiveMixin:
 
 
 class ApproachMixin:
-    def approach(self, target, *, arm=None):
+    def approach(self, target, *, arm=None, center_along=False):
         """Move the empty hand to a chosen Thing's checked contact. Never close.
 
+        Use center_along=True only for a symmetric whole object whose center
+        should also anchor the held pose. Requires a fresh vertical plan.
         This explicitly selects a target. Each leg is a native goto from the
         measured pose. A changed plan or missed arrival stops the cell.
         """
@@ -114,7 +117,10 @@ class ApproachMixin:
 
         version = (target.guidance or {}).get("version") if isinstance(target, Thing) else None
         identity = _id(target)
-        op = self._call("adaptive_approach", (identity,), dict(arm=arm, version=version))
+        options = dict(arm=arm, version=version)
+        if center_along is not False:
+            options["center_along"] = center_along
+        op = self._call("adaptive_approach", (identity,), options)
         side = op["arm"]
         token = op["operation_id"], op["plan_revision"]
         stages = ("pregrasp", "contact") if op["waypoint"]["stage"] == "pregrasp" else ("contact",)
@@ -128,11 +134,19 @@ class ApproachMixin:
             preview = self.goto(**pose, dry_run=True)
             if not preview.dry_run or not preview.ok:
                 raise RobotError(f"Approach stopped before {stage}. Inspect the path: {preview}")
+            sweep = preview.path_review or {}
+            if sweep.get("status") in ("needs_revision", "needs_observation"):
+                raise RobotError(f"Approach stopped before {stage}: {sweep['reason']}. {sweep['advice']}")
+            review = preview.geometry_review or {}
+            if review.get("status") in ("needs_revision", "needs_observation"):
+                raise RobotError(f"Approach stopped before {stage}: {review['reason']}. {review['advice']}")
             move = self.goto(**pose)
             status = self.action_status(side)
             op = status["operation"] or {}
             receipt = op.get("arrival") or {}
-            if (not move.ok or not move.moved or receipt.get("step") != status["step"]
+            arrival_fit = (move.geometry_review or {}).get("arrival", {})
+            if (arrival_fit.get("status") in ("needs_revision", "needs_observation")
+                    or not move.ok or not move.moved or receipt.get("step") != status["step"]
                     or receipt.get("stage") != stage or receipt.get("status") != "matched"
                     or receipt.get("outside_projected_margin") or status["gate"]["restricted"]
                     or (stage == "contact" and (status["arrival"] or {}).get("close_blocked"))

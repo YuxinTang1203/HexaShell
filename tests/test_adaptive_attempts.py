@@ -246,3 +246,29 @@ def test_held_transfer_refusal_is_not_a_tool_error_or_a_dispatched_move(tracker)
         assert not pos.latest_feedback["action_outcomes"]
     assert attempt["pattern"] == "static"
     assert not pos.motion_epoch and not tracker.report().get("tool_error")
+
+
+@pytest.mark.parametrize(("dropped", "held"), [("left", "right"), ("right", "left")])
+@pytest.mark.parametrize("partner", [{"goal": 0, "holding": True}, {"reached": False}])
+def test_one_sided_drop_preserves_partner_and_later_release(
+    tracker, dropped, held, partner
+):
+    tracker.update([grip(True, arm=held), grip(True, arm=dropped)], goal="pair", step=1)
+    pair = {
+        "name": "both",
+        "stateful": True,
+        "error": "Dropped: both arms stopped",
+        "summary": {dropped: {"dropped": True}, held: partner},
+        "arm_instances": {dropped: 4, held: 5},
+    }
+    failed = tracker.update([pair], goal="pair", step=2)
+    assert not tracker.report().get("blocked")
+    assert (failed["arm"], failed["instance_id"], failed["outcome"]) == (
+        dropped,
+        4,
+        "dropped",
+    )
+    lost = tracker.update([grip(False, "open", dropped)], goal="pair", step=3)
+    assert lost["outcome"] != "released_unverified"
+    released = tracker.update([grip(False, "open", held)], goal="pair", step=4)
+    assert (released["arm"], released["outcome"]) == (held, "released_unverified")

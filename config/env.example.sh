@@ -8,6 +8,10 @@
 # Agent settings (model, prompt, limits, motion profile...) are not here: they are in
 # xpolicylab/HexaShell/deploy.yml, and HEXASHELL_<NAME> variables override them per run.
 
+# RoboDojo runs automatically answer No to Kit's terminate-and-report hang prompt.
+# Uncomment to show that question interactively instead.
+# export HEXASHELL_KIT_AUTO_NO=0
+
 # RoboDojo checkout: the folder holding scripts/robodojo.sh and XPolicyLab/
 export ROBODOJO_ROOT=/path/to/RoboDojo/repo
 

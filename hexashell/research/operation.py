@@ -1,6 +1,9 @@
 """Episode-local intent, plan revision and observed effects. Never dispatch a robot action."""
 
 from copy import deepcopy
+from types import SimpleNamespace
+
+from .execution import motion_parts
 
 # A recommendation is a request to inspect or preview, not permission to move.
 _RECOVERY = {
@@ -46,6 +49,20 @@ _RECOVERY = {
         "Verify what is in the hand before using a previous target or transporting it.",
     ),
 }
+
+
+def _operation_parts(record):
+    receipt = SimpleNamespace(tool=record["name"], error=record.get("error"),
+                              summary=record["summary"], kwargs=record["kwargs"])
+    for arm, part, failure in motion_parts(receipt):
+        if arm is not None:
+            yield arm, part, failure
+        elif receipt.tool == "both" and failure in ("blocked", "unreachable_or_path"):
+            # A refusal before dispatch or a legacy stop may have no per-arm
+            # receipts. Invalidate the requested routes, never infer a grasp.
+            for side in ("left", "right"):
+                if side in receipt.kwargs or receipt.summary.get(side):
+                    yield side, receipt.summary.get(side) or {}, failure
 
 
 class Operations:
@@ -298,7 +315,8 @@ class Operations:
             ):
                 self.failure("localization", step=geometry.get("step"))
             elif (
-                geometry.get("support_consistent") is False
+                (geometry.get("support_consistent") is False or geometry.get("placement_consistent") is False
+                 or geometry.get("contained_consistent") is False)
                 and row["phase"] == "released"
             ):
                 self.failure("placement_mismatch", step=geometry.get("step"))
@@ -355,24 +373,17 @@ class Operations:
                 in ("unreachable", "localization")
             ):
                 self._update(active, waypoint=None, phase="remeasure", recovery=None)
-        sides = ("left", "right") if name == "both" else (kw.get("arm"),)
-        for arm in sides:
-            if arm not in ("left", "right"):
-                continue
-            part = result.get(arm) if name == "both" else result
-            if not part and name == "both" and arm not in kw:
-                continue
-            part = part or {}
+        for arm, part, failure in _operation_parts(record):
             row = self._for_arm(arm)
             if not row:
-                if not error and not part.get("refused"):
+                if failure not in ("blocked", "unreachable_or_path"):
                     continue
                 row = self._new(arm=arm)
                 self.arms[arm] = row
                 if not active:
                     self.active = row
             arrival = arrivals.get(arm) or {}
-            if part.get("blocked") or error.startswith("Blocked:"):
+            if failure == "blocked":
                 if executed and arrival.get("step") == step:
                     self._update(
                         row,
@@ -395,7 +406,7 @@ class Operations:
                     "missing_descent" if missed else "obstruction", row, step=step
                 )
                 continue
-            if error.startswith("NotExecuted:") or part.get("refused"):
+            if failure == "unreachable_or_path":
                 refusal = {
                     k: deepcopy(part[k])
                     for k in (

@@ -39,6 +39,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 env_file=${HEXASHELL_ENV:-$here/config/env.sh}   # machine settings: see config/env.example.sh
 [ -f "$env_file" ] || { echo "no machine settings: copy config/env.example.sh to config/env.sh (or set HEXASHELL_ENV)" >&2; exit 2; }
 source "$env_file"
+source "$here/scripts/kit-dialog/setup.sh"
 GPUS=${GPUS:-$(nvidia-smi --query-gpu=index --format=csv,noheader | paste -sd, -)}   # the GPUs we may use
 NEED=${NEED:-10000} SIM=${SIM:-9500}        # MiB left to launch; MiB a simulator counts as until it shows more
 SPACING=${SPACING:-45} ATTEMPTS=${ATTEMPTS:-3} SHIFT=${SHIFT:-20} QUIET=${QUIET:-1800}

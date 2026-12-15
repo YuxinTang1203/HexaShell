@@ -4,9 +4,9 @@ These are repeated requests or outcomes, not a judgment of physical progress.
 Only the audited task belief can supply verified state transitions.
 """
 
-from collections import Counter, deque
 import hashlib
 import json
+from collections import Counter, deque
 
 
 def _key(value):
@@ -26,31 +26,98 @@ def _period(history, *, minimum_repeats):
     return None
 
 
+_ARMS = ("left", "right")
+
+
+def _failure(part, error=""):
+    """One receipt or a call-level stop, in order of recovery priority."""
+    if part.get("dropped") or part.get("halt") == "Dropped" or error.startswith("Dropped:"):
+        return "dropped"
+    if part.get("ik_error") or error.startswith("NotExecuted:"):
+        return "unreachable_or_path"
+    if part.get("blocked") or part.get("refused") or part.get("halt") == "Blocked" or error.startswith("Blocked:"):
+        return "blocked"
+    if error:
+        return "tool_error"
+    if part.get("reached") is False:
+        return "motion_shortfall"
+
+
+def motion_parts(record):
+    """Yield (arm, public result, failure) without copying a cell stop to both arms."""
+    summary, error = record.summary, record.error or ""
+    failure = _failure(summary, error)
+    if record.tool == "both":
+        parts = [(side, summary[side], _failure(summary[side])) for side in _ARMS if summary.get(side)]
+        # Legacy traces can lack the two results. Never guess which arm slipped
+        # (or credit a release) if no arm confirms the reported stop.
+        if not failure:
+            yield from parts
+        elif any(kind == failure for _, _, kind in parts):
+            # The partner may finish short solely because the pair stopped.
+            for side, part, kind in parts:
+                yield side, part, None if kind == "motion_shortfall" else kind
+        else:
+            yield None, summary, failure
+        return
+    arm = summary.get("arm") or record.kwargs.get("arm")
+    losses = summary.get("dropped_arms")
+    if record.tool in ("goto", "home") and losses:
+        # A keeper stop belongs to the stationary hand. The pose still belongs
+        # to the moving hand, which can also have lost its own load.
+        if record.tool == "goto" and arm in _ARMS:
+            yield arm, summary, "dropped" if arm in losses else None
+        for side in losses:
+            if record.tool == "home" or side != arm:
+                yield side, {"arm": side, "dropped": True}, "dropped"
+        return
+    yield arm if arm in _ARMS else None, summary, failure
+
+
+def dropped_arms(record):
+    """None denotes a drop without a reliable side in a legacy or shared report."""
+    return tuple(side for side, _, failure in motion_parts(record) if failure == "dropped")
+
+
+def _opening(record, arm, part):
+    # Grip.goal is normalized by the driver. Older traces only contain the input.
+    args = record.kwargs.get(arm) if record.tool == "both" else record.kwargs
+    goal = part.get("goal")
+    if "goal" not in part and isinstance(args, dict):
+        goal = args.get("opening", args.get("grip"))
+    if isinstance(goal, str):
+        return {"close": 0, "closed": 0, "shut": 0, "open": 1, "opened": 1}.get(goal.strip().lower())
+    if isinstance(goal, (int, float)) and 0 <= goal <= 1:
+        return goal
+
+
+def executed_close(record):
+    """Track the operation phase from actual closes, including one side of both()."""
+    if not record.stateful or record.kwargs.get("dry_run") or record.tool not in ("gripper", "goto", "both"):
+        return False
+    for arm, part, failure in motion_parts(record):
+        if part.get("dry_run") or part.get("refused") or failure in ("unreachable_or_path", "tool_error"):
+            continue
+        # A moving goto can squeeze without emitting a separate Grip result.
+        goal = _opening(record, arm, part)
+        if goal is not None and goal <= .05:
+            return True
+    return False
+
+
 def grip_reports(record):
     """Yield executed grip results and driver-reported openings during motion."""
-    if not record.stateful or record.error or record.kwargs.get("dry_run"):
+    if not record.stateful or record.kwargs.get("dry_run") or record.tool not in ("both", "gripper", "goto"):
         return
-    if record.tool == "both":
-        parts = [(arm, record.summary.get(arm) or {}) for arm in ("left", "right")]
-    elif record.tool in ("gripper", "goto"):
-        parts = [(record.kwargs.get("arm"), record.summary)]
-    else:
-        return
-    for arm, part in parts:
+    for arm, part, failure in motion_parts(record):
+        if part.get("dry_run") or failure not in (None, "motion_shortfall"):
+            continue
         if part.get("release_report") is True and record.tool in ("goto", "both"):
-            if not (part.get("dry_run") or part.get("blocked") or part.get("dropped") or part.get("refused")):
-                yield part.get("arm", arm), False, False
-            continue
-        if record.tool == "goto":
-            continue
-        if part.get("refused") or "holding" not in part:
-            continue
-        # Grip.goal is normalized by the driver. Older traces only contain the input.
-        goal = part.get("goal", record.kwargs.get("opening"))
-        if isinstance(goal, str):
-            goal = {"close": 0, "closed": 0, "shut": 0, "open": 1, "opened": 1}.get(goal.strip().lower())
-        if isinstance(goal, (int, float)) and 0 <= goal <= 1:
-            yield part.get("arm", arm), goal <= .05, part["holding"]
+            yield arm, False, False
+        elif record.tool != "goto" and "holding" in part:
+            goal = _opening(record, arm, part)
+            if goal is not None:
+                yield arm, goal <= .05, part["holding"]
 
 
 class ExecutionFeedback:
@@ -103,17 +170,11 @@ class ExecutionFeedback:
         for r in records:
             if not r.stateful or r.kwargs.get("dry_run"):
                 continue
-            arm = r.kwargs.get("arm")
-            if r.summary.get("dropped") or (r.error or "").startswith("Dropped:"):
-                if arm in ("left", "right"):
-                    self.loaded.pop(arm, None)
-                else:
-                    # A failed both/home call may not identify which side slipped.
+            for side in dropped_arms(r):
+                if side is None:
                     self.loaded.clear()
-            if r.tool == "both":
-                for side in ("left", "right"):
-                    if (r.summary.get(side) or {}).get("dropped"):
-                        self.loaded.pop(side, None)
+                else:
+                    self.loaded.pop(side, None)
             for arm, closing, holding in grip_reports(r):
                 if arm not in ("left", "right"):
                     continue

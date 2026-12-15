@@ -176,3 +176,80 @@ def test_repeat_reaches_decision_after_extra_cell_and_resets_on_actual_hold():
     send(dict(close, summary=dict(holding=None)))
     send(dict(close, kwargs=dict(arm="right", opening="open")))
     assert not monitor.releases
+
+
+def test_paired_stop_keeps_independent_release_reminders():
+    pos = Pos("two arms", {}, lambda _: None)
+    monitor = ExecutionFeedback()
+
+    def pair(left, right, error=None):
+        pos.begin_cell()
+        pos.after_cell(
+            "",
+            [
+                {
+                    "name": "both",
+                    "stateful": True,
+                    "error": error,
+                    "summary": {"left": left, "right": right},
+                }
+            ],
+        )
+        monitor.observe(pos, pos.records[-1:], 0, "python", {})
+
+    close = {"goal": 0, "holding": True}
+    opened = {"goal": 1, "holding": False}
+    pair(close, close)
+    pair({"dropped": True}, {"reached": False}, "Dropped: both arms stopped")
+    assert set(monitor.loaded) == {"right"}
+    pair(opened, opened)
+    assert list(monitor.releases) == ["right"]
+    pair(
+        {"holding": False, "goal": 1, "halt": "Blocked"},
+        close,
+        "Blocked: both arms stopped",
+    )
+    assert set(monitor.loaded) == {"right"}
+    pair({"dropped": True}, opened, "Dropped: both arms stopped")
+    assert monitor.releases["right"]["release_report"] == "obs-5"
+
+
+def test_phase_uses_reported_goal_and_executed_commands_on_either_arm():
+    from hexashell.research.integration import _arguments
+
+    def started(name, args, result, *, ran=True, error=None):
+        pos, feed = trace()
+        feed(
+            {
+                "name": name,
+                "kwargs": _arguments(name, args, {}),
+                "summary": result,
+                "stateful": ran,
+                "error": error,
+            }
+        )
+        return pos.schedule.manipulation_started
+
+    assert started("gripper", ("left", "close"), {"goal": 0, "holding": True})
+    assert started(
+        "both", (None, {"grip": "shut"}), {"right": {"goal": 0.05, "holding": False}}
+    )
+    assert started(
+        "both", ({"grip": 0, "by": [0, 0, -0.1]},), {"left": {"reached": True}}
+    )
+    assert started(
+        "both",
+        (),
+        {"left": {"dropped": True}, "right": {"goal": 0, "holding": True}},
+        error="Dropped: left",
+    )
+    assert not started(
+        "both",
+        (),
+        {"left": {"refused": True, "goal": 0}, "right": {"reached": True}},
+        error="Blocked: refused",
+    )
+    assert not started(
+        "gripper", ("right", "close"), {"goal": 0, "holding": False}, ran=False
+    )
+    assert not started("gripper", ("right", "close"), {"goal": 1, "holding": False})

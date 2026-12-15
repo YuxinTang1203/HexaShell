@@ -180,9 +180,15 @@ class ActionGuard:
             "err_deg": round(move["err_deg"], 1),
             "close_blocked": arm in self._stops,
         }
+        if move.get("geometry_review"):
+            row["geometry_review"] = move["geometry_review"]
         if row["close_blocked"]:
             row.update(obstruction_step=self._stops[arm]["step"], advice=_ADVICE)
         comparison = self._comparison(arm, move, focus)
+        review = row.get("geometry_review")
+        if comparison and review and review.get("instance_id") != comparison["instance_id"]:
+            # Keep the original intent; a contradictory pose cannot corroborate it.
+            comparison = None
         if comparison:
             row["prior_measurement"] = comparison
             direct = step is not None and steps and step - steps == comparison["step"]
@@ -259,6 +265,9 @@ class ActionGuard:
 
     def after(self, record, step, *, focus=None, geometry=None, ambiguous=False):
         name, summary = record["name"], record["summary"]
+        if record["stateful"] or "current_at_measurement" in summary or name in ("find", "adaptive_focus"):
+            for row in self._arrivals.values():
+                row.pop("geometry_review", None)
         if ambiguous or name == "find" or (name == "adaptive_focus" and not focus):
             self.cancel_approach()
         elif name == "adaptive_focus":

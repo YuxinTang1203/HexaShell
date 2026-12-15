@@ -8,7 +8,7 @@ slip. Neither native carry association nor rigid propagation verifies identity.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -17,6 +17,7 @@ from ..motion.driver import HELD_SHIFT_M, REACH_DEG, REACH_M, MotionError
 from ..motion.pose import angles_of, rotation_of
 from ..vision.scene import _box_gap
 from .openvl.association import _held_measurement
+from .gaph.placement import carry_envelope
 
 
 @dataclass(frozen=True)
@@ -123,6 +124,7 @@ class HeldPose:
     def __init__(self, host, log):
         self.host = host
         self.log = log
+        self._center = None
         self._seen = {}
         self._holds = {}
 
@@ -173,7 +175,38 @@ class HeldPose:
         self._anchor(arm, hold, fit)
         self.log({"kind": "held_pose_rebound", **self.view(arm)})
 
-    def _close(self, arm, link):
+    @staticmethod
+    def _plan_key(op):
+        return (op.get("operation_id"), op.get("plan_revision"), op.get("arm"),
+                op.get("instance_id"), (op.get("source") or {}).get("measurement_id"))
+
+    def expect_center(self, op, xy, spread):
+        self._center = (self._plan_key(op), "pregrasp", tuple(xy), spread)
+
+    def track_center(self, op, record, step):
+        """Consume a correction only along the two checked legs and immediate close."""
+        if not self._center or record["kwargs"].get("dry_run"):
+            return None
+        name = record["name"]
+        if not record["stateful"] and name not in ("goto", "both", "gripper", "home", "wait"):
+            return None
+        key, stage, xy, spread = self._center
+        self._center = None
+        if (not op or self._plan_key(op) != key or record.get("error")
+                or record["kwargs"].get("arm") != key[2] or not record["stateful"]):
+            return None
+        receipt = op.get("arrival") or {}
+        if stage == "close":
+            if name == "gripper" and op["phase"] == "contact":
+                return key, xy, spread
+        elif (name == "goto" and op["phase"] == stage and receipt.get("step") == step
+              and receipt.get("stage") == stage and receipt.get("status") == "matched"
+              and receipt.get("reached") and not receipt.get("blocked")
+              and not receipt.get("outside_projected_margin")):
+            self._center = (key, "contact" if stage == "pregrasp" else "close", xy, spread)
+        return None
+
+    def _close(self, arm, link, center=None):
         identity = link.get("instance_id")
         driver = self.host.driver
         token = driver.caught.get(arm)
@@ -188,6 +221,13 @@ class HeldPose:
         if _box_gap(hand[:3, 3], fit.center, fit.size, heading) > REACH_M:
             hold.reason = "distant_contact"
             return
+        if center:
+            key, xy, spread = center
+            if (key[2:] == (arm, identity, fit.measurement)
+                    and np.linalg.norm(hand[:2, 3] - xy) <= REACH_M):
+                fit = replace(fit, center=(*xy, fit.center[2]), error=max(fit.error, spread))
+                self.log(dict(kind="held_center_refined", arm=arm, instance_id=identity,
+                              measurement_id=fit.measurement, center=fit.center, error_m=fit.error))
         self._anchor(arm, hold, fit)
 
     def _sync(self, arm):
@@ -208,7 +248,7 @@ class HeldPose:
                 hold.probe = None
         return hold
 
-    def after(self, record, outcomes, links, *, follow=None):
+    def after(self, record, outcomes, links, *, follow=None, center=None):
         """Update on executed actions, including losses reported by the non-moving arm."""
         if record.get("kwargs", {}).get("dry_run") or record.get("stateful") is False:
             return
@@ -217,7 +257,7 @@ class HeldPose:
             if outcome != "holding":
                 self._holds.pop(arm, None)
             elif not link.get("continued"):
-                self._close(arm, link)
+                self._close(arm, link, center)
         for arm in list(self._holds):
             hold = self._sync(arm)
             if not hold or not hold.fit:
@@ -237,6 +277,7 @@ class HeldPose:
     def observe(self, thing, row):
         if not thing.id:
             return
+        self._center = None
         fit = _fit(self.host, thing, row)
         self._seen.pop(thing.id, None)
         if fit:
@@ -345,6 +386,14 @@ class HeldPose:
         hold.error = max(hold.error, discrepancy, tolerance)
         hold.reason = "tracked_multiview"
 
+    def envelope(self, arm):
+        """Return only synchronized and usable object geometry for a commanded sweep."""
+        hold = self._sync(arm)
+        if not hold or hold.suspect or not hold.fit or hold.relative is None:
+            return None
+        return dict(relative=hold.relative.copy(), size=hold.fit.size, oriented=hold.fit.yaw is not None,
+                    error_m=self._uncertainty(arm, hold)[1], instance_id=hold.identity)
+
     def view(self, arm=None):
         if arm is None:
             return {a: view for a in self.host.rig.arms if (view := self.view(a))}
@@ -419,4 +468,13 @@ class HeldPose:
         out.update(center_error_m=round(miss, 6), preview_steps=move.steps)
         if miss > REACH_M or angle_between(achieved[:3, :3], goal[:3, :3]) > math.radians(REACH_DEG):
             return dict(out, status="unreachable", reason="preview_miss")
+        # Evaluate the held volume separately from the native empty-hand path.
+        # _fit rejects weak views. Only include still-current independent measurements.
+        snap = self.host.snap
+        obstacles = {key: fit for key, fit in self._seen.items()
+                     if key != hold.identity and not fit.held_by and not snap.pictures_behind
+                     and (fit.step, fit.seq) == (snap.step, snap.seq)}
+        out["occupancy"] = carry_envelope(
+            driver.grasp_pose(arm), achieved, hold.relative, hold.fit.size, oriented=hold.fit.yaw is not None,
+            error=self._uncertainty(arm, hold)[1] + miss, table_z=self.host.rig.table_z, obstacles=obstacles)
         return dict(out, status="preview", suggestion=command)

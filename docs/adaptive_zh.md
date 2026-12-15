@@ -4,6 +4,8 @@
 
 原生部署默认 `off`，研究脚本默认 [`minimal_native`](research_zh.md)。本页的自动几何、持物追踪和执行限制只在显式选择 `adaptive` 或其对应消融时启用。它需要 RoboDojo RGB、SAM3、OpenVL 依赖和 `pos_adaptive=true`。环境配置见[研究分支安装说明](research_zh.md#在其他机器安装)。
 
+[GAPH 操作与复核指南](gaph_zh.md)介绍多物体方案、手写抓姿复核、三维轮廓体、可编程工作区、搬运和放置检查。
+
 ### 通用接口的边界
 
 `adaptive` 只消费 HexaShell 当前会话的公开观测、测量、动作回执和执行模型声明的操作意图。调度器不按任务名、物体名称、布局号或指令句式选择规则。执行模型负责理解自然语言，决定是否需要声明操作参数。该实现仍依赖 RoboDojo 的 RGB Scene、机械臂驱动与原生物体编号。移植到其他仿真器或真机前需要提供对应的会话适配。
@@ -17,7 +19,7 @@
 | `progress_lite.py`、`pos_v4.py`、`pos_harness.py` | Python 只要求代码，进度字段可选。PoS 根据公开证据拟定状态，独立审核后才提交。检查结果不会重放动作。 |
 | `openvl_routed.py`、`composite_harness.py` | 文本存在歧义时展示编号供选择。保存原图、绑定编号、候选号、原生掩码和测量编号的关联。原生 `find` 仍返回掩码列表。 |
 | `hosts/hexashell_perception.py`、`minimal_gaph.py` | Fast 给出可编辑的上下两个位置，AGP 打开同一次测量的掩码和标定。二者都只读。即使步数未变，同编号重新测量也使旧工作区失效。 |
-| `grasp_proposals.py`、`grasp_execution.py` | 保留已验证的原生抓姿方向，记录每段实际到位和试抬结果。显式调用 `approach` 才前进，接触后单独闭爪。原版完整 GAPH 的三维实体、双侧接触支撑和碰撞检查与这里的轮廓投影、运动学预检有区别。 |
+| `grasp_proposals.py`、`grasp_execution.py` | 保留已验证的原生抓姿方向，记录每段实际到位和试抬结果。显式调用 `approach` 才前进，接触后单独闭爪。当前实现支持局部轮廓体、双侧指垫采样和已测邻物的条件扫掠检查。它无法证明真实物理接触。 |
 
 关闭 OpenVL 后，`adaptive_no_openvl` 仍可用原生测量、Fast、AGP、`task_geometry` 和 `approach`。关闭 GAPH 后，`adaptive_no_gaph` 保留原生感知与 OpenVL。持物中心预测需要 OpenVL 的实例关联，`carry_preview` 还要用 GAPH 检查动作。见[四组对照](../tests/test_shared_native_perception.py)和[跨单元动作测试](../tests/test_adaptive_native_sequence.py)。
 
@@ -40,7 +42,15 @@ python -m bench.adaptive_suite stack_blocks --layouts 10 11 --seed 0 --gpu 0 \
 
 省略 `--profiles` 和 `--ablation` 时只比较 `off` 和 `minimal_native`。如需复现原九组实验，可显式传入 `--profiles off pos openvl gaph pos,openvl pos,gaph openvl,gaph full adaptive`。每个布局反转上一个布局的运行顺序。默认一个 GPU 依次运行。默认只生成计划，`--run` 才执行。输出写入独立的 `results/suite_时间/`，可以通过 `--output` 指定新的目录。每完成一局就检查任务、种子、布局、模式和官方结果，并单独核对请求上限、执行轮数上限与时间预算。任一设置不符即停止，保留原始记录，不把该局写入 `summary.json`。
 
-单局脚本沿用 32 轮、480 秒的研究默认值。批量对照默认 100 轮、100 次共享请求、5400 秒。对照使用 `HEXASHELL_PAIRED_REQUEST_LIMIT`，正值优先于 `HEXASHELL_RESEARCH_MAX_REQUESTS`，在原生和扩展组都计算模型请求、重试和压缩。辅助审核也从同一限额扣除。设为 0 时沿用各模式原有的预算逻辑。比较时还应固定模型、采样设置、技能、任务描述、起始布局文件和代码版本。
+历史配置的普通批量对照默认 100 轮、5400 秒，四组消融默认再限制为 100 次共享请求。短测配置统一为 32 轮、480 秒、32 次共享请求。单局与批量的 Qwen 参数见[模型与预算](research_zh.md#对齐模型与预算)。对照使用 `HEXASHELL_PAIRED_REQUEST_LIMIT`，正值优先于 `HEXASHELL_RESEARCH_MAX_REQUESTS`，在原生和扩展组都计算模型请求、重试和压缩。辅助审核也从同一限额扣除。设为 0 时沿用各模式原有的预算逻辑。比较时还应固定模型、采样设置、技能、任务描述、起始布局文件和代码版本。
+
+### 对照实验的预算校验
+
+命令行和 Python 的 `bench.adaptive_suite.plan()` 共用预算规则。默认基线固定为 `off` 与 `minimal_native`，需要比较自适应策略时显式传入 `--profiles off minimal_native adaptive`。包含任何 `adaptive_no_*` 组且未指定正的共享请求上限时，默认使用历史配置的 100 次或短测配置的 32 次。若只需 32 轮决策和 100 次请求，可用 `--turns 32 --limit 100`。显式的请求上限必须为正整数，普通配对不设上限时省略该参数。
+
+加载已有计划时，启动前会检查同一任务、种子和布局各组的轮数、时间和请求上限。旧计划缺少 `turns` 字段时沿用正的 `limit` 值。回放仍会把缺少共享请求上限的历史消融组列入 `incomplete`，不会补写历史参数。
+
+离线运行 `.venvs/research/bin/python -m pytest -q tests/test_research_baselines.py tests/test_adaptive_suite.py` 可检查默认分组、请求耗尽、正常结束和四组消融汇总。离线场景使用固定回复，不能据此推断真实模型的任务成功率。
 
 ## 模块如何自动交接
 
@@ -53,6 +63,10 @@ python -m bench.adaptive_suite stack_blocks --layouts 10 11 --seed 0 --gpu 0 \
 5. **动作后复核**，夹持后观察短距离试抬，滑脱后重新定位，放置后退臂并查看当前原图。只有独立审核引用实际收到的当前原图、确认目标满足且审核后的状态已移除该目标，才记作目标进展。仿真器自动结束时仍以官方判定为准。
 
 `o.guidance` 是返回时的静态副本。运动、重新测量、切换目标或更改手臂后，不可继续依赖旧建议。运行时会撤下过期几何，但无法使模型保存在 Python 变量中的数值自动消失。开始新的搜索时撤下临时候选。对同一测量、同一操作复用已计算结果，显式指定不同约束时重新检查。
+
+### 双臂动作回执
+
+`both()` 停止时，按左、右两侧的实际回执更新状态。左侧掉落而右侧仍持有物体时，保留右侧的持物记录。没有分臂信息的旧轨迹只记录能确认的事实。零步拒绝不推进动作版本，也不算作已执行的闭爪。单臂、双臂和移动中的闭爪共用阶段判断。夹爪回执只能描述当前持物情况，任务完成仍需独立证据。
 
 ## 连续操作与复测
 
@@ -140,6 +154,27 @@ robot.confirm_action(side, "transport", evidence=g["evidence"])
 尺寸变化超过原尺寸的 20% 且超过 5 mm 时，GAPH 会比较两次测量的误差范围。两次误差之和必须小于 10 mm，中心、轴向转动引起的边缘移动、支撑面和接触平面的变化都必须在误差范围内。拟合高度与顶面额外考虑一个高度网格间隔。新接触高度还必须落在两次测量扣除各自误差后的内部区间。重新求截面后，检查边缘变化、可见性和实际开度，扣除运动学偏差后的单侧余量必须大于两次误差之和。误差只用于估计分辨能力，不代表成功概率。
 
 `geometry.revision_check.basis` 分别以 `exact`、`local` 和 `uncertainty_overlap` 标记同帧复用、常规局部修正和误差范围相容的局部修正。有缓存但未通过复核时，日志 `gaph_revision_fallback` 记录具体原因。没有缓存时直接完整查询。
+
+### OpenVL 如何核查复测身份
+
+开启 OpenVL 身份核查后，原生 Scene 在写回测量前把候选交给 OpenVL 比较。原生基线和 minimal 不启用该检查。系统只读取测量已有的图像和掩码，排除机械臂遮挡像素，不会为核查额外调用模型或相机。
+
+复测后先看 `o.found`，再看 `robot.object_memory(o.id)["source"].get("identity_check")`。首次观测可能没有比较结果。测量回执中的 `current_eligible` 表示新几何是否可用，不能证明身份连续。
+
+| 状态 | 含义与处理 |
+|---|---|
+| `consistent` | 已比较的观测相容。保留编号，仍需核对任务目标。 |
+| `unverified` | 缺少可比较的像素、共同视角或连续观测等。新几何可能有效。若任务要求原件，先查历史图和操作证据，必要时请求确认。 |
+| `uncertain` | 外观或尺寸可疑，或上次冲突尚未解决。暂停复用旧编号的几何。 |
+| `conflict` | 可比较视角的外观明显不符。暂停复用旧编号的几何，撤销依赖该身份的持物关联。 |
+
+后两种状态下，按旧编号复测会返回 `found=False`。检查 `identity_check.baseline` 和当前测量的 `view_image_ids`，把上一次可信测量与新视图对照。可以移开遮挡后再复测，也可以调用 `Visual_Grounding_Tool` 查看编号，并用 `robot.locate_candidate(binding_id, n)` 重新选取。新选择可能分配新编号，核对后再用 `robot.focus` 表达操作意图。多次重复错误候选不会使它成为旧编号的参照。
+
+参照最多保留 64 个实例。发生过争议且参照已被淘汰时，需要重新选择。对比使用可见像素的颜色中位数、色度、离散度和多视角尺寸，阈值来自合成场景。换光源、反光、翻面会影响结果。外观相同的物体在遮挡下交换时，仅凭画面无法确认哪个是原件。
+
+同类物在画面中同时出现时，OpenVL 还会检查其他独立区域。只有颜色比较均匀、色彩明显的区域才参与这项检查。两个以上共同视角同时看到近似颜色对调时，系统报告 `competing_appearance_exchange` 并暂停复用旧编号。多个几乎同色的物体无法区分时，`indistinguishable_peers` 表示身份未经核实。它仍可能返回有效位置和旧编号。若任务要求原件，需要其他标识或连续动作证据。区域对照本身不创建新实例。
+
+复测没有找到目标时，先检查 `p.found`，直接读取 `p.center` 会触发 `NotFound`。旧位置没有可靠匹配时，按描述重新搜索整个画面，核对结果后使用新对象。若出现多个候选，用当前画面的编号进行选择。核实对象前不要继续按旧坐标执行动作。读取某只手的状态时使用 `robot.state().right` 或 `robot.state().left`。
 
 ### 身份冲突后的重新关联
 
@@ -318,6 +353,7 @@ robot.look("head")
 | `adaptive` | 三个模块全部开启。 |
 | `adaptive_no_pos` | 无 PoS 进展记录、额外步骤字段、独立审核、完成审核或失败历史排序。视觉、几何和到位回执通过 `ADAPTIVE_CONTEXT.adaptive` 交付。 |
 | `adaptive_no_openvl` | 无 OpenVL 工具、视觉档案、重复观测与部件推断、随动检查。GAPH 可读取原生 Scene 当前有效测量。持物只保留原生线索，撤下持物位姿、释放位移和搬运预检。 |
+| `adaptive_no_agp` | 只关闭模型的可编程几何工作区，保留内置几何和运动复核。通过 `--gaph-study` 单独比较。 |
 | `adaptive_no_gaph` | 无 Fast、AGP、自动几何、接触段方案、补抬或搬运预检。仍提供持物位姿。保留基于原生测量的高度提示、严重受阻检查和腕部复测。缺少计划时不因高度独自拒绝闭爪。 |
 
 下列命令默认只打印计划。追加 `--run` 启动仿真与模型调用。布局数字只是示例，正式评测前要检查使用历史和布局文件哈希。
@@ -382,6 +418,8 @@ HEXASHELL_RECOVERY_POLICY=/tmp/hexashell-recovery.json HEXASHELL_RESEARCH=adapti
 第一条读取完整的 `events.jsonl` 与 `result.json`。原生模式缺少 PoS 的公开调用窗口，只报告可观察的量。旧轨迹不推断未记录的目标、视觉进展或官方分数，窗口缺失时清空追踪器。严格配对按已记录的配置、任务和有效预算，排除重跑歧义。无布局哈希时只比对记录的布局编号等信息。汇总 Token 包含缓存，不能直接当作费用。
 
 `observed` 各指标均返回分子、分母和比率。无样本的比率为 null。首次闭爪持物只计有明确回执的独立闭爪指令。部分收拢可能实际拿起物体，但不能由此推断上述回执。滑脱与连续空抓后再次持物按同臂计算，不证明物体身份。不可达预检与拒绝实际运动分别统计。`matched` 给出两组共同成功和各自独有的成功次数。
+
+两种回放都按 `dropped_arms` 记录实际滑脱的手臂，包括另一臂移动时静止手的滑脱，以及回到初始位置时的滑脱。一次持物最多计一次滑脱。旧版 `goto` 仍按原有的 `dropped` 标记统计，旧版 `home` 只有总标记时不推测手臂。
 
 第二条近似回放历史受阻后闭爪，单列已启用实时检查的局。旧记录不能还原所有驱动内部状态，无法推断拦截后的得分或误拦率。
 

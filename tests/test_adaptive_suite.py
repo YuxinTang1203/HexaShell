@@ -112,3 +112,41 @@ def test_default_research_launcher_retains_explicit_profile(tmp_path, override):
         ["bash", "scripts/run_research.sh", "t", "0", "7", "0"], env=env, cwd=tmp_path, text=True
     )
     assert actual.strip() == (override or "minimal_native")
+
+
+def test_programmatic_ablation_default_is_replayable(tmp_path, monkeypatch):
+    rows = suite.plan(["t"], [4], 1, 0, suite.ABLATIONS, turns=5, seconds=60)
+    dest = tmp_path / "out"
+
+    def stub(cmd, env, **kwargs):
+        assert env["HEXASHELL_PAIRED_REQUEST_LIMIT"] == env["HEXASHELL_RESEARCH_MAX_REQUESTS"] == "100"
+        assert env["HEXASHELL_MAX_TURNS"] == "5"
+        _write(dest, env["HEXASHELL_RESEARCH"], name=cmd[-1].removeprefix("out_"), cap=100)
+
+    monkeypatch.setattr(suite.subprocess, "run", stub)
+    suite.run(rows, dest)
+    summary = json.loads((dest / "summary.json").read_text())
+    assert summary["ablation"]["complete"][0]["n"] == 1
+    assert not summary["ablation"]["incomplete"]
+
+
+@pytest.mark.parametrize("change", [{"limit": 0}, {"turns": 20}, {"seconds": -1}, {"limit": True}])
+def test_invalid_saved_budget_rejected_before_launch(tmp_path, monkeypatch, change):
+    rows = suite.plan(["t"], [4], 1, 0, suite.ABLATIONS)
+    rows[-1].update(change)
+    monkeypatch.setattr(suite.subprocess, "run", lambda *a, **kw: pytest.fail("launched invalid suite"))
+    with pytest.raises(ValueError):
+        suite.run(rows, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("limit", [-1, 0, 1.5, True])
+def test_invalid_explicit_request_limit(limit):
+    with pytest.raises(ValueError):
+        suite.plan(["t"], [4], 1, 0, limit=limit)
+
+
+def test_default_profiles_are_independent_of_adaptive():
+    rows = suite.plan(["t"], [4], 1, 0)
+    assert [row["profile"] for row in rows] == ["off", "minimal_native"]
+    assert all((row["turns"], row["limit"], row["seconds"]) == (100, 0, 5400) for row in rows)

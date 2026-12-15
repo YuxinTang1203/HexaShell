@@ -1,8 +1,8 @@
-# 在 HexaShell 中运行 PoS、OpenVL 和精简版 GAPH
+# 在 HexaShell 中运行 PoS、OpenVL 和 GAPH
 
 这个分支以 HexaShell 上游 `7988c6a` 为基础，迁移范围是 RoboDojo 双臂 RGB 配置。三个模块从原项目的 `gaph_minimal.json` 所选实现迁入，共用 HexaShell 的 Episode、沙箱、Scene、SAM3 和 Driver v2。策略进程无需导入 PyRUA。原始项目仅用于可选的新旧结果对照。
 
-建议先用 `minimal_native`。它沿用 HexaShell 完整操作说明、原生感知和驱动，叠加 PyRUA 的 PoS、OpenVL 与精简 GAPH。扩展实验使用 [adaptive 模式](adaptive_zh.md)。
+建议先用 `minimal_native`。它沿用 HexaShell 完整操作说明、原生感知和驱动，叠加 PyRUA 的 PoS、OpenVL 与精简 GAPH。扩展实验使用 [adaptive 模式](adaptive_zh.md)。[GAPH 使用指南](gaph_zh.md)包含可编程工作区、原生动作复核和针对 AGP 的三组对照。
 
 | 比较项 | `minimal_native` | `adaptive` |
 | --- | --- | --- |
@@ -46,14 +46,35 @@ HEXASHELL_SCRIPT="$PWD/bench/research_smoke.py" bash scripts/run_research.sh gen
 
 最后一条用固定脚本在扩展坞场景中测试感知和运动预检。它不调用模型、不移动手臂。评测器会记录未完成，因为任务要求把扩展坞抬高 10 厘米。请检查 `cells.jsonl` 中的测量、Fast 参数、AGP 投影、预检结果和零步数。该脚本中的查询语句只用于这个开发场景。
 
-原生部署文件默认 `research: "off"`，便于继续使用上游工具。研究启动脚本默认 32 个执行回合、32 次共享 HTTP 请求、480 秒、每次最多 2400 个输出 Token、单次超时 90 秒。研究模式下，维护、重试、压缩和执行共用 HTTP 上限。关闭研究模块时沿用原生回合限制，HTTP 上限不生效。跨配置比较时请核对实际请求数。可通过同名大写环境变量加 `HEXASHELL_` 前缀覆盖设置，例如 `HEXASHELL_RESEARCH_MAX_REQUESTS=48`。
+原生部署文件默认 `research: "off"`。单局研究脚本选择 `minimal_native` 和 Driver v2，模型和预算从部署文件及环境配置读取。研究环境示例只在模型名为 `qwen3.8-flash` 时载入 [Qwen 配置](../config/qwen.sh)。
+
+### 对齐模型与预算
+
+| 设置 | 历史配置 `history`，默认 | 短测 `smoke`，显式选择 |
+|---|---|---|
+| 推理 | `reasoning_effort=high`，不发关闭思考参数 | `enable_thinking=false`，模板也关闭 |
+| 采样 | 不设温度和模型随机种子 | 温度 0，种子 1700 加评测种子 |
+| 每请求输出上限 | 8192 token | 2400 token |
+| 每局决策轮数、时间 | 100 轮，5400 秒 | 32 轮，480 秒 |
+| 单次请求超时 | 900 秒 | 90 秒 |
+| 共享 HTTP 请求上限 | 无额外上限 | 32 次，含维护、重试和压缩 |
+
+依据是 [PyRUA 早期归档的实际设置](https://github.com/YuxinTang1203/pos-openvl-reproduction/blob/0795e71/logs/robodojo-fusion-20261114/run-settings.json)。归档任务为插管。这里对齐模型请求和可用时间，保留各框架的原生工具和历史管理。核对 `result.json` 的 `settings`、`tokens.reasoning` 和实际请求数。旧版 `config/env.sh` 若写死 32 轮、禁用思考或清空推理强度，请移除这些覆盖项，并按 [示例](../config/research.example.sh) 在加载模型后引入 `qwen.sh`。
+
+单局 Qwen 和批量计划都从 [research_budgets.conf](../config/research_budgets.conf) 读取预算。批量短测只需在启动 Python 前指定 `HEXASHELL_QWEN_PROFILE=smoke`，不用重复指定轮数和时间。历史配置下四组消融默认共享 100 次请求，短测下为 32 次。上限按每局计算。
+
+批量参数优先级从高到低为命令行或 Python 的显式参数、启动进程的环境变量、配置文件默认值。`--turns`、`--seconds`、`--limit` 分别覆盖 `HEXASHELL_MAX_TURNS`、`HEXASHELL_BUDGET_S`、`HEXASHELL_PAIRED_REQUEST_LIMIT`。仅指定 `--limit` 时同步设定决策轮数。批量计划在加载单机 `env.sh` 前生成，单机配置应保留已有预算变量。可先执行以下命令查看计划，确认后再加 `--run`。
+
+```bash
+HEXASHELL_QWEN_PROFILE=smoke .venvs/research/bin/python -m bench.adaptive_suite general_pickup --layouts 19 --seed 1
+```
 
 ## PyRUA 精简版基线
 
 `minimal` 对应 PyRUA 的 `outputs/reach/minimal-v1/after` 冻结配置。它在 HexaShell 里运行 PoS、OpenVL、原生多视角测量和两个可选的 GAPH 工具。运行不需要安装 PyRUA。原生默认值仍为 `off`，研究脚本默认 `minimal_native`。以 32 次共享请求、480 秒、Driver v2 运行一个布局可用以下命令。
 
 ```bash
-HEXASHELL_RESEARCH=minimal bash scripts/run_research.sh general_pickup 1 19 0
+HEXASHELL_QWEN_PROFILE=smoke HEXASHELL_RESEARCH=minimal bash scripts/run_research.sh general_pickup 1 19 0
 ```
 
 | PyRUA 冻结版 | 迁移后 |
@@ -72,13 +93,13 @@ Fast 读取原始测量的中心和闭合方向，默认按中心横坐标选择
 
 `minimal_native` 只取消 `general_pickup` 的说明替换。它和 `minimal` 使用相同的工具、运动接口及审核预算。两组用于核查提示词影响。需要自动关联、腕部复测建议、动作检查和多段路径预检时选择 [adaptive](adaptive_zh.md)。
 
-PoS 使用冻结版的事件调度和完成审核，忽略 `HEXASHELL_POS_ADAPTIVE`。默认维护总预算为整局的 20%，每阶段为整局的 10%，单阶段上限为 120 秒且受请求超时限制。480 秒预算下，两阶段共需 96 秒，普通开局预留 32 秒给最终审核，因此初始状态通常只做本地记录。辅助调用和执行调用共用请求上限。
+PoS 使用冻结版的事件调度和完成审核，忽略 `HEXASHELL_POS_ADAPTIVE`。默认维护总预算为整局的 20%，每阶段为整局的 10%，单阶段上限为 120 秒且受请求超时限制。5400 秒下，维护可用 1080 秒，首次审核所需的 240 秒可以分配。480 秒预算下，两阶段共需 96 秒，普通开局预留 32 秒给最终审核，因此初始状态通常只做本地记录。显式限制 HTTP 次数时，辅助调用和执行调用共用上限。
 
 复测原始三个布局时，分别使用种子和布局组合 `0/8`、`1/19`、`2/25`。批量入口可显式指定 `--profiles off minimal minimal_native full adaptive`。默认计划只配对 `off` 与 `minimal_native`。
 
 ```bash
 for pair in 0-8 1-19 2-25; do
-  .venvs/research/bin/python -m bench.adaptive_suite general_pickup \
+  HEXASHELL_QWEN_PROFILE=smoke .venvs/research/bin/python -m bench.adaptive_suite general_pickup \
     --seed "${pair%-*}" --layouts "${pair#*-}" --gpu 0 --profiles minimal \
     --limit 32 --seconds 480 --run
 done
@@ -132,6 +153,86 @@ OpenVL 的 `visual_data`、`visual_candidate`、`visual_project`、`locate_candi
 
 主动提交 `finish(status="success", summary=...)` 时，PoS 需要当前证据和整任务审核。未批准时，智能体获得原因并可继续。其他结束状态保留原生语义。仿真器可以先自动结束，最终成绩始终来自 RoboDojo。默认给维护分配总预算的 20%，按剩余预算和阶段数安排调用，预留执行与结束审核时间。用 `HEXASHELL_POS_BUDGET_FRACTION` 和 `HEXASHELL_POS_STAGE_S` 调整。脚本模式不消费辅助模型请求。
 
+### PoS 在两次审核之间保留哪些信息
+
+启用自适应 PoS 后，执行模型可以直接读取 `POS_CONTEXT.local`。即使没有额外审核预算，本地跟踪也会处理工具回执。未产生记录时可以没有该字段。冻结的 minimal 组合沿用原协议。
+
+- `recent_measurements` 最多列出四个当前测量的实例编号、来源和调用序号。复测同一对象会替换旧引用，运动会使旧测量失效。引用有效并不保证身份正确。
+- `last_grip_reports` 按手保存最近一次有明确结果的夹持、空抓、释放或掉落报告。结合 `epoch` 和 `sequence` 判断新旧。持物反馈不能确认物体身份，松爪不能确认放置结果。
+- `last_change` 中的 `info` 和 `physical` 是最近一次记录到新信息或动作变化时的单元序号。它们没有完成任务的含义。`last_question` 保留模型上次提出的问题，收到新证据后由模型判断是否已回答。
+- `recovery` 只在同一关注项下检测到近期重复时出现。查看 `basis`、`sequences` 和 `advice`，判断是否应该改变视角、调整方案或回到原目标。实际动作仍由智能体决定，执行检查和未解决的身份问题优先。
+- `world.objects` 最多保留 12 个实例，`world.relations` 最多保留 24 条关系。每条带来源单元、调用序号和运动版本。当前的夹持关联、支撑估计、包含估计均属暂定，检查 `basis` 和 `consistent`。运动使先前关系变为历史记录。复测会撤下依赖旧测量的几何关系。
+- `world.motion` 只显示本轮可比较的位移。同一编号和标签在不同运动版本都有无警告的多视角测量，且中心距离超过两次估计误差之和，才记录位移。只移动手、只预测物体位姿、用旧高度补足遮挡区域都不能证明位移。未记录位移时仍可能发生运动。
+- `active_question` 根据当前证据提出一个问题，例如夹爪和物体位移不符、支撑证据冲突、只有容器外框、落点超差。与模型自己写的 `last_question` 分开。物体编号、手臂、参考物及相关证据可用于核对。它不会触发额外请求，也不会替代当前执行检查。
+- `progress` 分开记录新信息、动作回执、观测位移、最近一次审核确认的子目标及整项任务批准状态。查看 `last_satisfied_review.this_cell` 区分本轮审核与历史记录。即使中心落在容差内，也不能据此排除旋转、掉落或尚未撤手。
+
+#### 原始任务、证据冲突和脱困跟踪
+
+`original_instruction_parts` 按句子、换行、中英文逗号、部分并列词和顺序词分段。括号中的坐标与数字间的逗号保留在原片段。最多合并成 12 组，单片段沿用原任务。分段只用于逐项核对，不能代替对原文的理解。即使首次分解漏掉子目标，各次审核和执行仍能看到这些片段。
+
+多片段任务的终审若报告满足，审核模型必须在顶层 `instruction_review` 填写每个编号对应的对象。旧版只填理由字符串会被拒绝。每项含 `reason`、`evidence` 和可选的 `kind`。下例假设终审实际收到了相关回执和图像。
+
+```json
+{
+  "instruction_review": {
+    "part-1": {"kind":"event","reason":"夹爪在搬运前报告持物","evidence":"obs-4"},
+    "part-2": {"kind":"condition","reason":"当前画面可见方块位于托盘内","evidence":"obs-9-image-0"},
+    "part-3": {"kind":"condition","reason":"画面可见夹爪已远离方块","evidence":"obs-9-image-0"}
+  }
+}
+```
+
+- `condition` 是默认值，须引用本次审核已交付、当前运动版本有效且列入 `completion.evidence` 的结果图像。
+- `event` 表示过去发生的事件，可引用已交付的历史图像或工具回执。对应来源必须可用。
+- `background` 仅用于背景，来源写 `task`。至少一项必须引用当前结果图像。程序能核对来源，事件和条件的语义仍由审核模型判断。
+
+
+`world.relations` 的 `conflict` 表示两项证据直接冲突，例如同一只手的空手回执与测量所报的持有关系相反。`uncertainty` 表示两项证据可能共存，例如双手共同持物，或物体接触桌面时夹爪还未松开。查看 `source`、`call` 和另一条来源 `from_source`、`from_call`。复测和运动会重新判断这些关系。
+
+自适应 PoS 从首次终审起按图像字节摘要检查初始画面。改标签、换编号或写一段解释都不能把相同图像变成物体发生变化的证据。若操作任务只能提供与开局完全相同的图像，审核员应返回未知。对于明确的纯观察指令，例如“确认盒盖是否关闭”，可用 `unchanged_explanation` 说明现有画面为什么足够。该例外采用有限的中英文观察指令模式。操作后恰好回到原画面的任务可能需要补充其他当前视角。图像字节不同也不能保证任务已完成。
+
+`persistent_check` 在同一关注范围内连续三个决策点仍需核实相同问题时提示执行者检查信息增益。出现新信息、已确认进展或焦点变化会重置计数。不同工具之间切换也能触发提示。`recovery_outcome` 追踪近期本地告警后的回执，区分重复、方案已变但效果未知、获得信息、没有证据、同轮独立审核确认进展。目标或参照物改变时不会把新尝试归给原来的困境。这些提示都不会自行执行动作、增加请求或批准任务。
+
+若任务明确规定世界坐标中的物体中心和容差，执行模型可以在获得实例编号后，把下面的可选参数放进 `step`。这里假设已在清单中登记了持续条件 `place`，物体编号为 1。坐标为 XY 或 XYZ，单位为米。
+
+```json
+{"center_check":{"id":"place","instance_id":1,"target_m":[0.18,-0.08],"tolerance_m":0.01}}
+```
+
+`local.center_checks` 只在当前有可用的多视角测量时显示。中心距离加估计误差仍在容差内记为 `inside`，减去估计误差仍超出容差记为 `outside`，其余记为 `uncertain`。这些误差是估计值。目标坐标、容差和实例由执行模型提供，模型仍需核对原任务与身份。再次提交相同条件的合法参数可更新绑定。该检查不修改审核结论。
+
+执行模型可以在调用 Python 工具时携带可选的 `step` 元数据。下面是参数示例，元数据写在 `code` 外，不是传给 robot 的 Python 语句。
+
+```json
+{
+  "code": "robot.look('head')",
+  "step": {
+    "goal": "task-root",
+    "phase": "observe",
+    "expected": "区分待搬运物体和支撑面",
+    "missing": "目标是否受遮挡？",
+    "requirements": [
+      {"id": "lift", "kind": "event", "target": "曾把目标竖直提起 10 厘米"},
+      {"id": "place", "kind": "condition", "target": "目标稳定留在指定位置"},
+      {"id": "clear", "kind": "condition", "target": "夹爪已撤离"}
+    ],
+    "focus": "lift"
+  }
+}
+```
+
+清单由智能体按原任务补充，最多 12 项。后续省略条目不会删除旧项，沿用同一编号改写要求会得到提示。没有提交清单时，系统保留原任务和已审核的目标，不会自行猜测任务拆分。`focus` 是本地关注项，不会替换已审核目标的编号。
+
+例如模型查看当前原始图像后，可以在后续 `step` 内附加 `"report":{"id":"lift","image":"obs-8-image-0"}`。编号必须来自本回合实际交付、仍然有效的工具图像。状态 `claimed` 仅表示模型提出了带引用的判断。后续运动会将持续条件改为 `recheck`，历史事件保留原来的时间。引用被淘汰后须复核。原任务、模型清单与独立审核的范围彼此分开。模型声明不能批准完成。
+
+本地检测在重复失败、相同回执、周期为 2 或 3 的重复序列，以及重复测量当前目标和参照物以外的对象时给出提示。它和独立审核的 `health` 并行工作，不会生成虚假的审核分数，也不要求额外模型调用。新证据或目标变化会结束不再适用的提示。它只能识别可见的短期模式，无法从图像摘要判断完整任务语义。
+
+### PoS 如何防止上一版目标被漏掉
+
+独立审核更新时，PoS 会比较上一版已接受的信息缺口和任务要求。删除、改写或去掉关联对象时，审核员须通过 `gap_changes` 交代去向、当前证据和理由。首次拆分原任务占位项允许新增具体子目标。普通审核可按同类目标映射拆分、合并和重命名，已解决的任务要求需要当前结果图像或符合条件的独立效果审核。终审应保留所有待确认项，使用 `resolved_gaps` 逐项确认。后续新交互会撤销批准，恢复刚刚清空的项目，同时遵循新观测的有效期。
+
+审核失败时保留上一次有效判断和待审证据。程序可以验证证据引用、时效和目标覆盖关系，无法独立保证审核模型看懂了当前图像。仿真器仍独立判分。
+
 ### PoS 按需维护
 
 以下调度适用于扩展配置。精简组合沿用上文的冻结版调度。扩展配置启用 PoS 后，默认使用 `HEXASHELL_POS_ADAPTIVE=1`。开局保留原始任务作为未完成目标。每个工具执行后，本地更新动作结果、测量来源、证据时效、子目标和失败反馈。未调用模型维护时，执行上下文的状态标记为 `local_tracking`。若维护失败，状态会显示失败原因。不把夹持反馈或执行模型自述升级为已完成的任务。
@@ -146,9 +247,9 @@ PoS 的主要职责是根据公开证据维护物理实体、属性和关系（`
 - 连续至少 6 个未执行运动的 Python 单元，并且距上次维护已过至少 6 个执行回合。
 - 尚未维护时，开局已过 12 个执行回合。首次维护后，普通间隔延长至 20 个执行回合。两种情况均须有待处理证据。
 
-默认 32 次共享 HTTP 尝试、480 秒策略预算、维护比例 20%。普通维护最多使用 `max(0, floor(32 × 0.2) - 2) = 4` 次 HTTP 尝试，含重试。启用共享请求上限 N 时，普通维护还受 `max(4, floor(N / 10))` 约束，取两个上限中的较小值。N 为 100、维护比例为 20% 时，普通维护最多请求 10 次。首次维护之后，若主动维护额度不足 4 次，暂停纯定期和观察停滞触发，优先处理实际执行问题。普通维护不能用掉给下一次执行和最终审核预留的请求，也不能动用最后一组审核的时间。执行请求仍会消耗全局额度。若 `research_max_requests=0`，仅由时间和事件约束普通维护。小预算下普通维护可能完全由本地跟踪代替。
+以短测为例，32 次共享 HTTP 尝试、480 秒策略预算、维护比例 20%。普通维护最多使用 `max(0, floor(32 × 0.2) - 2) = 4` 次 HTTP 尝试，含重试。启用共享请求上限 N 时，普通维护还受 `max(4, floor(N / 10))` 约束，取两个上限中的较小值。N 为 100、维护比例为 20% 时，普通维护最多请求 10 次。首次维护之后，若主动维护额度不足 4 次，暂停纯定期和观察停滞触发，优先处理实际执行问题。普通维护不能用掉给下一次执行和最终审核预留的请求，也不能动用最后一组审核的时间。执行请求仍会消耗全局额度。若 `research_max_requests=0`，仅由时间和事件约束普通维护。小预算下普通维护可能完全由本地跟踪代替。
 
-默认上限下，普通维护最多完成两组状态生成和审核。原版 PoS 的循环检测需要四次有进度评分的状态更新，仅靠这两组审核无法启动。短局仍根据每次动作反馈提示失败原因和恢复办法。研究长任务的循环检测时，请为更多审核配置足够的请求和时间预算，并核对 `health.window_ready`。
+上述短测上限下，普通维护最多完成两组状态生成和审核。原版 PoS 的循环检测需要四次有进度评分的状态更新，仅靠这两组审核无法启动。短局仍根据每次动作反馈提示失败原因和恢复办法。研究长任务的循环检测时，请为更多审核配置足够的请求和时间预算，并核对 `health.window_ready`。
 
 执行层另有一个有界的本地检查，最近六次观察和失败分别记录。连续三次相同观察、两轮长度为 2 或 3 的相同序列、同一操作重复失败或同臂重复空抓时，`execution_feedback` 给出涉及的观察编号和可尝试的改变。图像使用已登记的像素摘要，实际运动会清空观察记录，目标切换会清空两类记录。同一执行目标下，分别记住双臂最近的空抓反馈。相隔不超过 6 个工具单元的同臂空抓可以跨越退回、重新接近和开爪。该臂报告夹持成功或执行目标切换时重置相应记录。同一轮的后续观察不会清掉重复空抓提醒。预检不计为失败循环。检查本身不调用模型，也不判定任务进展和完成，提示不强制执行。维护调度仍受上述预算约束。可在事件日志中搜索 `execution_pattern`。
 
@@ -192,7 +293,7 @@ cp -n config/research.example.sh config/env.sh
 bash scripts/check_research.sh
 ```
 
-按本机路径设置 `config/env.sh` 的仿真 conda 环境名，确保 conda 在 PATH 中。该文件不提交。模型地址和密钥由外部环境提供。Qwen 复现实验使用 `HEXASHELL_QWEN_NO_THINKING=1`、空 `HEXASHELL_REASONING_EFFORT` 和 `HEXASHELL_STREAM=0`，采样温度为零，种子为 1700 加评测种子。
+按本机路径设置 `config/env.sh` 的仿真 conda 环境名，确保 conda 在 PATH 中。该文件不提交。模型地址和密钥由外部环境提供。
 
 如需和旧版做数值对照，下面两条命令使用原项目环境读取历史实现和归档。它们不启动仿真。
 

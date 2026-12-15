@@ -35,9 +35,11 @@ def _source(thing, link):
     keys = ("measurement_id", "prior_measurement_id", "selection", "binding_id",
             "candidate_number", "source_image_id", "camera", "source_step", "source_seq")
     refs = {key: link[key] for key in keys if isinstance(link.get(key), (str, int))}
+    if link.get("identity_check"):
+        refs["identity_check"] = deepcopy(link["identity_check"])
     if link.get("view_image_ids"):
         refs["view_image_ids"] = {cam: ref for cam, ref in link["view_image_ids"].items()
-                                  if cam in thing.masks and isinstance(ref, str)}
+                                  if (cam in thing.masks or link.get("identity_conflict")) and isinstance(ref, str)}
     return refs
 
 
@@ -398,6 +400,10 @@ class ObjectMemory:
         event = review.get("outcome")
         arm = review.get("arm")
         intended = (review.get("association") or {}).get("intended_instance_id")
+        check = record["source"].get("identity_check") or {}
+        if check.get("status") in ("conflict", "uncertain"):
+            return choose("inspect_identity", f"Compare {check['baseline']} with the current masks. "
+                          "Inspect the original object and alternatives before choosing a fresh measurement.")
         # Failed segmentation can leave the original, uninterrupted grip in
         # place. Do not turn that absence into either a new identity search or
         # advice to measure the same occluded pixels again on every turn.

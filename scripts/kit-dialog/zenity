@@ -1,0 +1,11 @@
+#!/bin/bash
+# Zenity returns 1 for the cancel button ("No").
+if [[ $# == 13 && $1 == --no-wrap && $2 == --no-markup &&
+      $3 == --title && $4 == 'Kit appears to be hanging' &&
+      $5 == --text && $6 == 'Do you want to terminate Kit and send a report?' &&
+      $7 == --icon-name && $8 == dialog-error && $9 == --question &&
+      ${10} == --ok-label && ${11} == Yes && ${12} == --cancel-label && ${13} == No ]]; then
+    echo '[HexaShell] zenity Kit hang prompt: No (continue, no report)' >&2
+    exit 1
+fi
+exec "${HEXASHELL_REAL_ZENITY:-/usr/bin/zenity}" "$@"

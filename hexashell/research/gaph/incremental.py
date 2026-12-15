@@ -244,6 +244,12 @@ class IncrementalGrasp:
                   "step": new.step, "seq": new.seq, "uncertainty_m": new.error, "box_width_m": new.size[1],
                   "open_gap_m": new.gap, "rejections": {}}
         query._grasp_fields(result, requested_lift_m, resume_contact=resume)
+        if gaph.adaptive:
+            query.review_candidates(gaph, gaph._current(target_id), workspace, [plan])
+            if plan["grasp_check"]["status"] != "estimated":
+                return self._fallback(gaph, target_id, reason="changed_contact_or_obstacle")
         result.update(candidates=[plan], arms_checked=[arm], revision_mode=mode, resume_contact=resume,
                       revision_check=check)
+        if gaph.adaptive:
+            query.add_center_evidence(gaph, gaph._current(target_id), workspace, result)
         return result

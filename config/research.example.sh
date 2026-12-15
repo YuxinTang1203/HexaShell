@@ -6,6 +6,7 @@ export EVAL_ENV=RoboDojo
 export HEXASHELL_SAM3_URL="${HEXASHELL_SAM3_URL:-http://127.0.0.1:18300}"
 # Configure HEXASHELL_API_BASE, HEXASHELL_MODEL and OPENAI_API_KEY in the calling shell.
 # The default key file is ~/.config/hexashell/api-key and takes precedence if present.
-# For the optional Qwen preset, set HEXASHELL_QWEN_NO_THINKING=1,
-# HEXASHELL_REASONING_EFFORT="" and HEXASHELL_STREAM=0.
 # Optionally select a specific simulation GPU with RESEARCH_SIM_GPU_UUID.
+if [[ "${HEXASHELL_MODEL:-}" == qwen3.8-flash ]]; then
+    source "$(dirname "${BASH_SOURCE[0]}")/qwen.sh"
+fi

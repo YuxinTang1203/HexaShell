@@ -570,6 +570,7 @@ class Driver:
         self.offered = False
         self.actions = 0
         self.log = log or (lambda event: None)
+        self.trace_step = self.trace_plan = None
         self.pair: Pair | None = None  # while two arms move at once (see both)
 
     def new_turn(self) -> None:
@@ -595,6 +596,8 @@ class Driver:
             action[f"{arm}_ee_joint_state"] = [float(self.grip_goal[arm])]
         self.now = self.link.act(action)
         self.actions += 1
+        if self.trace_step is not None:
+            self.trace_step()
         for arm in self.rig.arms:
             self.grip_low[arm] = min(self.grip_low[arm], float(self.now.arms[arm].gripper))
             self.trail[arm] = [*self.trail[arm][-2:], self.now.arms[arm].joints.copy()]
@@ -630,29 +633,8 @@ class Driver:
                 math.degrees(angle_between(pose[:3, :3], start[:3, :3])))
 
     # -- goto ------------------------------------------------------------------------------------
-    def goto(self, arm: str, xyz=None, *, by=None, pitch=None, yaw=None, roll=None, grip=None,
-             path: str = "auto", dry_run: bool = False, things: Sequence[Solid] = (), contact: bool = False,
-             gentle: bool = False) -> Move:
-        """``things``: the measured Things, to say when the path goes into one (never a refusal).
-        ``gentle=True`` moves at the end pace all the way (ik.SPEEDS["v1"]) instead of ``self.speed``.
-
-        The plan stops early when the arm stalls against something (see STOP_LAG_M) and when what it
-        carries slips out (see DROP_READING; not in the last DESCENT_M of a descent); such a move, one
-        that ends BLOCKED by more than RAISE_LAG_M, and a release that leaves the fingers on what they
-        held (see FREE_GAP_M) set ``Move.halt``.  A descent with the gripper open and empty held up by
-        more than OPEN_RAISE_LAG_M (but no more than RAISE_LAG_M) does not: the next close on that arm is
-        refused once (see SUSPECT_LAG_MM).  ``contact=True`` (a press, push or insertion meant to meet
-        resistance) turns all of that off and settles for the full SETTLE_ACTIONS.  A target only a
-        little too low for the fingertips to clear the table is raised (see CLEAR_RAISE_M)."""
-        arm = check_arm(arm)
-        if path not in ("auto", "line", "swing"):
-            raise MotionError("path must be 'auto' (straight line, else a joint swing close to it), 'line' "
-                              "or 'swing'")
-        chain = self.chains[arm]
-        # R1: what the arm held slipped out 1.00 % of the actions that moved it 3 cm or more, 0.39 % of
-        # slower ones; a top-heavy figurine was lost in 5 of 7 fast carries
-        speed = ik.SPEEDS["v1"] if gentle else self.speed
-        q_now = self.now.arms[arm].joints.copy()
+    def resolve_pose(self, arm, xyz=None, *, by=None, pitch=None, yaw=None, roll=None, grip=None):
+        """Resolve a native command without planning or changing the driver state."""
         pose_now = self.grasp_pose(arm)
         # angles left out keep those the arm's last motion was asked for, not where a reach limit or a
         # contact left the hand (R0 kept the read-back pose, so a twist was carried into later moves);
@@ -680,6 +662,33 @@ class Driver:
             target = homogeneous(held, point)
         else:
             target = homogeneous(rotation_of(*want), point)
+        return pose_now, point, want, goal_grip, kept, target
+
+    def goto(self, arm: str, xyz=None, *, by=None, pitch=None, yaw=None, roll=None, grip=None,
+             path: str = "auto", dry_run: bool = False, things: Sequence[Solid] = (), contact: bool = False,
+             gentle: bool = False) -> Move:
+        """``things``: the measured Things, to say when the path goes into one (never a refusal).
+        ``gentle=True`` moves at the end pace all the way (ik.SPEEDS["v1"]) instead of ``self.speed``.
+
+        The plan stops early when the arm stalls against something (see STOP_LAG_M) and when what it
+        carries slips out (see DROP_READING; not in the last DESCENT_M of a descent); such a move, one
+        that ends BLOCKED by more than RAISE_LAG_M, and a release that leaves the fingers on what they
+        held (see FREE_GAP_M) set ``Move.halt``.  A descent with the gripper open and empty held up by
+        more than OPEN_RAISE_LAG_M (but no more than RAISE_LAG_M) does not: the next close on that arm is
+        refused once (see SUSPECT_LAG_MM).  ``contact=True`` (a press, push or insertion meant to meet
+        resistance) turns all of that off and settles for the full SETTLE_ACTIONS.  A target only a
+        little too low for the fingertips to clear the table is raised (see CLEAR_RAISE_M)."""
+        arm = check_arm(arm)
+        if path not in ("auto", "line", "swing"):
+            raise MotionError("path must be 'auto' (straight line, else a joint swing close to it), 'line' "
+                              "or 'swing'")
+        chain = self.chains[arm]
+        # R1: what the arm held slipped out 1.00 % of the actions that moved it 3 cm or more, 0.39 % of
+        # slower ones; a top-heavy figurine was lost in 5 of 7 fast carries
+        speed = ik.SPEEDS["v1"] if gentle else self.speed
+        q_now = self.now.arms[arm].joints.copy()
+        pose_now, point, want, goal_grip, kept, target = self.resolve_pose(
+            arm, xyz, by=by, pitch=pitch, yaw=yaw, roll=roll, grip=grip)
         table_z = self.rig.table_z
         if point[2] < table_z + 0.003:
             return self._refused(arm, point, want, pose_now, [
@@ -773,6 +782,8 @@ class Driver:
             return self._refused(arm, point, want, pose_now, [why + hint], dry_run=dry_run)
         closing = goal_grip is not None and goal_grip <= 0.05 and not self.squeezing(arm)
         actions = ik.actions_for(plan, speed, empty=self.holding(arm) is False and not closing)
+        if self.trace_plan is not None and self.pair is None:
+            self.trace_plan(arm, [q_now, *actions], opening_after)
         hit = self._path_hit(arm, [q_now, *actions], span, things, point)
         if hit:
             notes.append(f"on the way {hit_words(hit)} and may hit it - lift first, or come from above")
@@ -911,6 +922,9 @@ class Driver:
                   and self.rig.gripper.gap(reading.gripper, False) < held_before_open + FREE_GAP_M)
         if caught:
             notes.append(short_open_note(reading.gripper, pose[2, 3] <= self.rig.table_z + NEAR_TABLE_M, caught=True))
+        losses = (arm,) if dropped else ()
+        if stop == "keeper":
+            losses += (keeper,)
         halt = "Dropped" if stop == "keeper" else ""
         if not contact and not halt:
             if stop == "slip" or (dropped and watch_slip and reading.gripper <= DROP_READING):
@@ -925,6 +939,7 @@ class Driver:
                               and self.rig.gripper.gap(reading.gripper, False) > held_before_open)
         move = Move(arm=arm, reached=err_m <= REACH_M and err_deg <= REACH_DEG, moved=True,
                     release_report=release_report,
+                    dropped_arms=losses,
                     target=tuple(round(float(v), 4) for v in point), target_angles=want,
                     at=tuple(round(float(v), 4) for v in pose[:3, 3]), angles=display_angles(pose[:3, :3]),
                     err_mm=1000 * err_m, err_deg=err_deg, steps=self.actions - start_actions,
@@ -934,6 +949,7 @@ class Driver:
                   "steps": move.steps, "err_mm": round(move.err_mm, 1), "err_deg": round(err_deg, 1),
                   "lag_mm": round(1000 * lag, 1), **({"held": way} if way else {}), "path": plan.kind,
                   "planned": len(actions), **({"kept_yaw": kept} if kept is not None else {}),
+                  **({"dropped_arms": losses} if losses else {}),
                   **({"dropped": True} if dropped else {}), **({"stopped": stop, "sent": sent} if stop else {}),
                   **({"contact": True} if contact else {}), **({"halt": halt} if halt else {})})
         return move
@@ -1432,11 +1448,13 @@ class Driver:
             for i in range(n):
                 self.send({a: p[min(i, len(p) - 1)] for a, p in paths.items()})
             self._settle({a: self.start_q[a] for a in moving})
-        drops = [f"{a}: {d}" for a in arms if (d := self._dropped(a))]
+        losses = {a: d for a in arms if (d := self._dropped(a))}
+        drops = [f"{a}: {d}" for a, d in losses.items()]
         result = Homing(arms={a: (1000 * self.home_offset(a)[0], self.home_offset(a)[1]) for a in arms},
                         steps=self.actions - start, steps_left=self.steps_left(), notes=drops + notes,
-                        dropped=bool(drops))
-        self.log({"kind": "home", "arms": arms, "steps": result.steps, **({"dropped": True} if drops else {})})
+                        dropped=bool(drops), dropped_arms=tuple(losses))
+        self.log({"kind": "home", "arms": arms, "steps": result.steps,
+                  **({"dropped": True, "dropped_arms": result.dropped_arms} if drops else {})})
         return result
 
     def wait(self, n: int) -> int:

@@ -11,7 +11,8 @@ from itertools import combinations
 
 import numpy as np
 
-from . import estimates
+from . import estimates, spatial
+from .program import ProgramMixin
 from .calibration import View, triangulate_point
 
 
@@ -247,8 +248,132 @@ class MinimalWorkspace:
         return result
 
 
-class GeometryWorkspace(MinimalWorkspace):
-    """Extended workspace with local mask sections."""
+class GeometryWorkspace(ProgramMixin, MinimalWorkspace):
+    """Conditional geometry and local mask sections on a versioned observation."""
+
+    def visual_hull(self, low, high, *, spacing=.004):
+        """Intersect registered silhouettes in a world XYZ box, at most 262144 cells.
+
+        Returns voxel centres (points), their visible boundary subset (surface),
+        and grid diagnostics. Unknown cells are neither occupied nor proven empty.
+        No height, cavity, depth or physical contact follows from mask overlap alone.
+        """
+        self._check_current()
+        if not self._pairs:
+            return dict(status="unknown", reason="insufficient_parallax",
+                        grade="CONDITIONAL_VISUAL_HULL", points=np.empty((0, 3)), surface=np.empty((0, 3)))
+        return spatial.visual_hull(self._frames, project_rows, low, high, spacing)
+
+    def features(self, low, high, *, axis=(0, 0, 1), spacing=.004, points=None, error_m=None):
+        """Inspect a box rotated about its centre so local Z follows axis.
+
+        Use registered silhouettes for holes, entrances, loops and extensions.
+        With caller-supplied surface points, estimate relief relative to the
+        median observed height. Missing samples never count as holes.
+        """
+        from .features import features
+
+        self._check_current()
+        if points is None and not self._pairs:
+            return {"status": "unknown", "reason": "insufficient_parallax", "candidates": []}
+        if error_m is None:
+            error_m = self._section.get("error_m") or 0.
+        result = features(self._frames, project_rows, low, high, spacing, axis, points, error_m)
+        result.setdefault("candidates", [])
+        return result
+
+    def tool_ends(self, points, *, axis=None, fraction=.15):
+        """Two extremal regions of a shape. The caller selects the functional end."""
+        from .features import tool_ends
+
+        return tool_ends(self._samples(points), axis, fraction)
+
+    def motion_axis(self, track, *, error_m=.002):
+        """Estimate translation or rotation of one world landmark tracked in order."""
+        from .features import motion_axis
+
+        return motion_axis(self._samples(track), error_m)
+
+    def surface_frame(self, points, *, toward=None, tangent=None):
+        """Plane frame with local +Z toward a world point, +X along a projected direction.
+
+        Columns of axes are world unit vectors. With no hints the normal sign
+        and in-plane rotation use deterministic conventions, not observed features.
+        """
+        return spatial.surface_frame(self._samples(points), toward, tangent)
+
+    def keypoints(self, points, *, frame=None):
+        """Box centre, centroid, extents and sample extrema along the frame axes."""
+        return spatial.keypoints(self._samples(points), frame)
+
+    def relation(self, points, reference, *, frame=None):
+        """Target minus reference, per-axis signed box overlap and containment margins."""
+        return spatial.relation(self._samples(points), reference, frame)
+
+    def fit_circle(self, points):
+        """Fit a 3-D rim. Inspect angular coverage and RMS error before using its radius."""
+        return spatial.fit_circle(self._samples(points))
+
+    def fit_cylinder(self, points, axis=None):
+        """Fit a side-wall sample along a specified axis or test three principal directions."""
+        return spatial.fit_cylinder(self._samples(points), axis)
+
+    def check_sections(self, hypotheses):
+        """Check 1–128 dict(xyz=..., yaw=...) in order. No IK or motion."""
+        self._check_current()
+        if not 1 <= len(hypotheses) <= 128:
+            raise ValueError("expected_1_to_128_sections")
+        return [self._grip_section(h["xyz"], h["yaw"]) for h in hypotheses]
+
+    def search_sections(self, *, yaws=None, pitches=None, stations=None, target_region=None, limit=None):
+        """Rank up to 128 world XYZ station × yaw combinations by one-sided margin.
+
+        Only vertical approaches are modeled. Optional [low, high] restricts
+        station centres, not the physical jaws. checks retains rejected probes.
+        """
+        self._check_current()
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            raise ValueError("expected_positive_section_limit")
+        if pitches is not None and (np.size(pitches) != 1 or not np.all(np.asarray(pitches) == 90)):
+            raise ValueError("only_vertical_sections_supported")
+        if stations is None:
+            stations = self._section.get("xyz")
+            if stations is None:
+                raise ValueError("supply_world_xyz_stations")
+        xyz = _rows(stations, 3)
+        if target_region is not None:
+            low, high = _rows(target_region, 3)
+            if not np.isfinite([low, high]).all() or np.any(low > high):
+                raise ValueError("expected_ordered_finite_bounds")
+            xyz = xyz[np.all((xyz >= low) & (xyz <= high), axis=1)]
+        angles = np.arange(0., 180., 15.) if yaws is None else np.atleast_1d(np.asarray(yaws, dtype=float))
+        if angles.ndim != 1 or not 1 <= len(angles) * len(xyz) <= 128:
+            raise ValueError("expected_1_to_128_sections")
+        probes = [dict(xyz=p.tolist(), yaw=float(y)) for p in xyz for y in angles]
+        checks = [self._grip_section(**h) for h in probes]
+        feasible = [i for i, row in enumerate(checks)
+                    if row["status"] == "estimated" and row["min_side_margin_m"] > 0]
+        best = sorted(feasible, key=lambda i: -checks[i]["min_side_margin_m"])[:limit]
+        return dict(hypotheses=[probes[i] for i in best], indices=best, probes=probes, checks=checks)
+
+    def validate_grasp(self, xyz, angles, *, gap_m=None, start_xyz=None, obstacles=None):
+        """Check a proposed contact and optional straight approach against calibrated views.
+
+        Angles are pitch, yaw, roll in degrees. Additional obstacles supplement measured
+        boxes. A projected fit cannot certify physical support or reachability.
+        """
+        from .validation import validate_grasp
+
+        data = self._section
+        gap = data.get("open_gap_m")
+        if gap_m is not None:
+            gap = float(gap_m)
+            if not np.isfinite(gap) or gap <= 0 or gap > data["open_gap_m"] + 1e-9:
+                raise ValueError("gap_m outside gripper range")
+        return validate_grasp(self, xyz, angles, gap_m=gap, error_m=data.get("error_m"),
+                              support_z=data.get("support_z"), top_z=data.get("top_z"),
+                              start_xyz=start_xyz, tip_offset_m=data.get("tip_offset_m", .013),
+                              obstacles=() if obstacles is None else obstacles)
 
     def grip_section(self, xyz=None, yaw=None):
         """One horizontal slice of the projected visual hull, at a proposed closing line.
@@ -261,6 +386,9 @@ class GeometryWorkspace(MinimalWorkspace):
         surface contact, reachability or object identity. This never edits a plan.
         """
         self._check_current()
+        return self._grip_section(xyz, yaw)
+
+    def _grip_section(self, xyz, yaw, *, allow_offset=False):
         xyz = self._section.get("xyz") if xyz is None else xyz
         yaw = self._section.get("yaw") if yaw is None else yaw
         gap = self._section.get("open_gap_m")
@@ -283,7 +411,14 @@ class GeometryWorkspace(MinimalWorkspace):
         points = point + offsets[:, None] * axis
         reasons = np.stack([project_rows(frame, points)["reason"] for frame in self._frames.values()])
         inside = (reasons == "").all(axis=0)
-        if not inside[half]:
+        if not inside[half] and allow_offset and inside.any():
+            # A missing mask hit can be a biased seed. An occluder or camera
+            # boundary between that seed and the section is not free space.
+            idx = np.flatnonzero(inside)
+            corridor = reasons[:, min(half, idx[0]):max(half, idx[-1])+1]
+            if not np.isin(corridor, ["", "outside_mask"]).all():
+                return dict(result, reason="occluded_search_interval")
+        elif not inside[half]:
             rejected = {cam: reason for cam, reason in zip(self._frames, reasons[:, half]) if reason}
             return dict(result, reason="center_not_visible_in_all_masks", rejected_views=rejected,
                         note="Check the selected point and assumed height. A hidden point may need a new view.")

@@ -112,6 +112,13 @@ class Gaph:
         self.log = log
         self.minimal = minimal
         self.adaptive = adaptive
+        self.center_advice = False
+        self.box_priors = {}
+        self.held_pose = None
+        self.map = None
+        if not minimal:
+            from .scene_map import SceneMap
+            self.map = SceneMap(host, log)
         self._versions = {}
         self._failed = {}
         self.failure_history = None
@@ -123,6 +130,17 @@ class Gaph:
 
         method = {"gaph_fast": self._fast, "gaph_agp": self._agp, "gaph_check": self._check,
                   "gaph_query": self._query}.get(name)
+        if self.map:
+            if name == "gaph_scene":
+                method = self.map.view
+            elif name == "gaph_path":
+                from .planning import check_path
+                from functools import partial
+                method = partial(check_path, self)
+            elif name == "gaph_grasps":
+                from .planning import plan_grasps
+                from functools import partial
+                method = partial(plan_grasps, self)
         if (self.minimal or self.adaptive) and name == "gaph_view_pose":
             method = self._view_pose
         if method is None or (self.minimal and name == "gaph_query"):
@@ -150,6 +168,8 @@ class Gaph:
 
     def measured(self, result):
         """Failed remeasurements can leave the last good Thing in Scene.records."""
+        if self.map and isinstance(result, Thing):
+            self.map.observe(result)
         if isinstance(result, Thing) and result.id and not result.found and self.host.scene is not None:
             old = next((t for t in self.host.scene.things() if t.id == result.id), None)
             if old is not None:
@@ -258,6 +278,12 @@ class Gaph:
         thing = self._current(identity)
         if arm is not None and arm not in self.host.rig.arms:
             raise ValueError("arm must be left or right")
+        plan = self.fast_plan(thing, arm)
+        self.log(dict(kind="minimal_fast", instance_id=str(thing.id), step=thing.step, plan=plan))
+        return plan
+
+    def fast_plan(self, thing, arm=None):
+        """Build a cheap, editable reference without choosing an operation or issuing a tool call."""
         geometry = self._geometry(thing)
         plan = None
         if geometry:
@@ -267,7 +293,6 @@ class Gaph:
             params = dict(arm=arm or ("left" if x < 0 else "right"), pitch=90., yaw=yaw, grip="open")
             plan = dict(pregrasp=dict(**params, xyz=[x, y, pre_z]),
                         contact=dict(**params, xyz=[x, y, contact_z], path="line"))
-        self.log(dict(kind="minimal_fast", instance_id=str(thing.id), step=thing.step, plan=plan))
         return plan
 
     def _workspace(self, thing, geometry):
@@ -283,15 +308,38 @@ class Gaph:
             raise ValueError("No registered mask in this view")
         if self.minimal:
             return dict(frames=frames, center=thing.center_xyz, snapshot_id=(thing.id, thing.step))
-        section = dict(open_gap_m=self.host.rig.gripper.open_gap_m,
+        section = dict(open_gap_m=self.host.rig.gripper.open_gap_m, center=thing.center_xyz,
                        xyz=(geometry[0], geometry[1], geometry[3]) if geometry else None,
                        yaw=thing.grip_yaw)
         return dict(frames=frames, center=thing.center_xyz, snapshot_id=(thing.id, thing.step),
                     section=section)
 
+    def scene_constraints(self, thing):
+        """Use current measurements and separately marked retained neighbours."""
+        from .query import _complete, _error
+
+        rig = self.host.rig
+        obstacles = []
+        for other in self.host.scene.things():
+            if other.id == thing.id or not self.is_current(other) or not _complete(other):
+                continue
+            if other.grip_yaw is None and not other.round:
+                continue
+            obstacles.append(dict(instance_id=other.id, center=list(other.center_xyz), size=list(other.size),
+                                  yaw=other.grip_yaw or 0., error_m=_error(other) or 0.))
+        if self.map:
+            seen = {thing.id, *(o["instance_id"] for o in obstacles)}
+            obstacles.extend(o for o in self.map.obstacles(seen) if o["state"]=="retained")
+        return dict(error_m=_error(thing), top_z=thing.top, obstacles=obstacles,
+                    support_z=max(rig.table_z, thing.on_z if thing.on_z is not None else rig.table_z),
+                    tip_offset_m=rig.tip_reach - rig.grasp_reach)
+
     def _agp(self, identity):
         thing = self._current(identity)
         data = self._workspace(thing, None if self.minimal else self._geometry(thing))
+        if not self.minimal:
+            data["section"].update(self.scene_constraints(thing), live_scene=True,
+                                   complete_views=len(data["frames"]) == len(thing.masks) == len(thing.views))
         # Two AGP handles opened on the same measurement may coexist. A new
         # Thing at the same step must invalidate both, even with identical pixels.
         previous, version = self._versions.get(thing.id, (None, 0))
@@ -301,8 +349,10 @@ class Gaph:
         self.log(dict(kind="minimal_agp", instance_id=str(thing.id), step=thing.step, cameras=list(data["frames"])))
         return dict(data, version=version)
 
-    def _check(self, identity, version):
+    def _check(self, identity, version, *, scene=False):
         thing = self._current(identity)
         ref, current = self._versions.get(thing.id, (None, None))
         if ref is None or ref() is not thing or version != current:
             raise ValueError("Measurement replaced. Reopen the geometry workspace")
+        if scene and not self.minimal:
+            return self.scene_constraints(thing)["obstacles"]
