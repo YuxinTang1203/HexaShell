@@ -7,7 +7,7 @@ import logging
 import numpy as np
 
 from ..kernel.host import CallFailed, Stop
-from ..robot.results import Grip, Move, Thing
+from ..robot.results import Both, Grip, Homing, Move, Thing
 from .records import _plain
 from .shadow import Shadow
 
@@ -88,6 +88,21 @@ def measure(thing, snap=None, scene=None):
     }
 
 
+def receipt(result):
+    if isinstance(result, Move):
+        return {
+            key: getattr(result, key)
+            for key in ("arm", "reached", "moved", "at", "target", "blocked", "dropped", "err_mm", "err_deg")
+        }
+    if isinstance(result, Grip):
+        return {key: getattr(result, key) for key in ("arm", "holding", "width_m", "goal", "opening")}
+    if isinstance(result, Both):
+        return {"parts": [receipt(part) for part in (result.left, result.right) if part is not None]}
+    if isinstance(result, Homing):
+        return {"arms": result.arms, "ok": result.ok, "dropped": result.dropped}
+    return None
+
+
 class Observer:
     """One writer per episode. The stored input is also the input to the live reducer."""
 
@@ -140,19 +155,6 @@ class Observer:
                 self.index += 1
                 if isinstance(result, Thing):
                     self.events.append(measure(result, after, host.scene))
-                receipt = None
-                if isinstance(result, Move):
-                    receipt = {
-                        "arm": result.arm,
-                        "reached": result.reached,
-                        "moved": result.moved,
-                        "at": result.at,
-                        "target": result.target,
-                        "blocked": result.blocked,
-                        "dropped": result.dropped,
-                    }
-                elif isinstance(result, Grip):
-                    receipt = {"arm": result.arm, "holding": result.holding, "width_m": result.width_m}
                 preview = bool(kwargs.get("dry_run"))
                 self.calls.append(
                     _plain(
@@ -161,7 +163,7 @@ class Observer:
                             "name": name,
                             "dry_run": preview,
                             "error": error,
-                            "receipt": receipt,
+                            "receipt": receipt(result),
                             "step_before": before.step,
                             "step_after": after.step,
                             "seq_before": before.seq,

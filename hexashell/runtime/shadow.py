@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from .effects import Effects
 from .grouping import batch, grouping
 from .world import Track, carry_history
 
@@ -17,6 +18,7 @@ class Shadow:
         self.sightings = {}
         self.tracks = {}
         self.grasps = {}
+        self.effects = Effects()
         self.current = set()
         self.observed = set()
         self.changed = False
@@ -110,6 +112,7 @@ class Shadow:
             "turns_since_grip": None if self.last_grasp is None else turn - self.last_grasp,
             "candidates": self.candidates.copy(),
             "changes": self.changes,
+            "effects": self.effects.snapshot(),
             "grasps": self.grasps,
             "world": {key: track.report(key in self.current) for key, track in self.tracks.items()},
             "last_seen": self.sightings.copy(),
@@ -134,6 +137,7 @@ class Shadow:
             self.last_index = call["index"]
             if call["dry_run"]:
                 continue
+            self.effects.before(call, self)
             if call["seq_before"] != call["seq_after"] or call["pictures_behind"]:
                 self.current.clear()
             for event in call["events"]:
@@ -145,6 +149,9 @@ class Shadow:
                     )
                     event = dict(event, stale=bool(stale))
                 self.event(event)
+                if event["kind"] == "measure" and event.get("id"):
+                    key = str(event["id"])
+                    self.effects.observe(key, self.tracks[key], key in self.current, event, self.last_index)
             self.grasps = carry_history(self.grasps, call)
             self.hands = call["hands"].copy()
             self.candidates = {

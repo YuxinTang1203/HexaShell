@@ -12,7 +12,7 @@ from pathlib import Path
 from hexashell.runtime.records import _plain
 
 
-def capture(out, *, evidence=False):
+def capture(out, *, evidence=False, probe=False):
     source = Path("native_run.py").read_bytes()
     if (
         hashlib.sha256(source).hexdigest()
@@ -41,11 +41,16 @@ def capture(out, *, evidence=False):
             )
             .replace("out=result,", "out=packets,")
         )
+    if probe:
+        # Experimental read only after the archived route has finished.
+        text = text.replace(
+            "    result = obs.report()", '        call("measure", b)\n    result = obs.report()'
+        )
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         ctx = {"checkout": Path(__file__).resolve().parents[1], "temp": Path(tmp)}
         exec(compile(text, "native_run.py", "exec"), ctx)  # noqa: S102 - pinned local fixture only
-        cases = list(ctx["placements"]())
+        cases = [] if probe else list(ctx["placements"]())
         if evidence:
             cases.extend(ctx["routes"]())
         for name, config in cases:
@@ -55,10 +60,14 @@ def capture(out, *, evidence=False):
             old = json.loads((Path("raw") / path.name).read_text())
             d = _plain(ctx["run"](name, config, "A"))
             reads = [{k: v for k, v in m.items() if k not in ("yaw", "err")} for m in d["reads"]]
+            if probe:
+                assert len(reads) == len(old["reads"]) + 1
+                reads.pop()
             if reads != old["reads"] or d["truth_hash"] != old["truth_hash"]:
                 raise RuntimeError(name)
             if evidence:
-                assert len(d["out"]) == len(d["calls"]) and d["calls"] == old["calls"]
+                assert len(d["out"]) == len(d["calls"]) == len(old["calls"]) + int(probe)
+                assert d["calls"][: len(old["calls"])] == old["calls"]
                 path.write_text(json.dumps(d["out"]))
             else:
                 path.write_text(json.dumps(d))
@@ -66,4 +75,8 @@ def capture(out, *, evidence=False):
 
 
 if __name__ == "__main__":
-    capture(Path(sys.argv[1]), evidence="--evidence" in sys.argv)
+    capture(
+        Path(sys.argv[1]),
+        evidence="--evidence" in sys.argv or "--probe" in sys.argv,
+        probe="--probe" in sys.argv,
+    )

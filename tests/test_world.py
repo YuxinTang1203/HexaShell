@@ -194,6 +194,9 @@ def test_native_shift_then_drop_in_one_cell():
         assert Shadow().reduce(packets[0])[0] == rows[0]
         grip = rows[0]["grasps"]["left"]
         assert grip["handle"] == first.id and grip["shifted"] and grip["state"] == "dropped"
+        last = rows[0]["effects"]["actions"][-1]
+        assert last["error"] == "Dropped" and last["parts"][0]["dropped"]
+        assert last["parts"][0]["position_error_mm"] > 0
         assert not rows[0]["world"][str(first.id)]["attributes"]
     finally:
         scene.close()
