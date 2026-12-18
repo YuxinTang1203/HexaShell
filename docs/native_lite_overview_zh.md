@@ -41,6 +41,7 @@ unset HEXASHELL_QUERIES HEXASHELL_FEEDBACK HEXASHELL_SHADOW HEXASHELL_FEEDBACK_P
 OPENAI_API_KEY=test-only python -m pytest -q tests/test_queries.py tests/test_physical.py tests/test_progress.py
 ```
 
+- [OpenVL 视觉记忆](openvl_zh.md)说明如何复测物体、比较外观和解读身份不确定性。
 - [GAPH 示例](gaph_api_zh.md)介绍抓取候选、放置边距和直线路径检查。路径检查只覆盖桌面与指定障碍物。
 - [感知状态](perception_state_zh.md)和[多视角融合](geometry_fusion_zh.md)解释测量来源、过期和冲突。
 - [物理反馈](physical_feedback_zh.md)和[后台记录](native_lite_zh.md)说明条件跟踪、日志与回放。
