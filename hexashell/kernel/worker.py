@@ -110,8 +110,14 @@ class Worker:
 
         import numpy as np
 
-        robot = importlib.import_module(proxy).Robot(self._rpc)
+        api = importlib.import_module(proxy)
+        robot = api.Robot(self._rpc)
         self.ns = {"__name__": "__cell__", "__builtins__": cell_builtins(workspace)}
+        if os.getenv("HEXASHELL_OPENVL") == "1":
+            from ..robot.query_proxy import OpenVL
+            self.ns["openvl"] = OpenVL(robot)
+        if hasattr(api, "Gaph"):
+            self.ns["gaph"] = api.Gaph(robot)
         self.ns["__builtins__"]["help"] = _help
         self.ns.update(robot=robot, np=np, math=math, RobotError=RobotError, NotExecuted=NotExecuted,
                        Blocked=Blocked, Dropped=Dropped, NotFound=NotFound)

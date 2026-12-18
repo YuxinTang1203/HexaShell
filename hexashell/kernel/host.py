@@ -64,7 +64,7 @@ Dispatch = Callable[[str, tuple, dict], Any]
 
 class Kernel:
     def __init__(self, workspace: Path, dispatch: Dispatch, *, cpu_s: float = 120.0, idle_s: float = 150.0,
-                 total_s: float = 1800.0, python: str | None = None, proxy: str = DEFAULT_PROXY,
+                 total_s: float = 1800.0, python: str | None = None, proxy: str = DEFAULT_PROXY, openvl: bool = False,
                  log: Callable[[dict], None] | None = None):
         self.workspace = Path(workspace).resolve()
         self.dispatch = dispatch
@@ -75,6 +75,7 @@ class Kernel:
         if not (proxy.startswith("hexashell.") and all(part.isidentifier() for part in proxy.split("."))):
             raise ValueError(f"the robot proxy must be a module of the hexashell package, not {proxy!r}")
         self.proxy = proxy
+        self.openvl = openvl
         self.log = log or (lambda event: None)
         self.proc: subprocess.Popen | None = None
         self.conn: Connection | None = None
@@ -96,6 +97,8 @@ class Kernel:
             "MKL_NUM_THREADS": "2",
             "TMPDIR": str(self.workspace),
         }
+        if self.openvl:
+            env["HEXASHELL_OPENVL"] = "1"
         self.proc = subprocess.Popen(
             [self.python, "-I", "-B", "-c", BOOT, str(theirs.fileno()), str(self.workspace), str(ROOT),
              str(self.cpu_s), self.proxy],

@@ -6,10 +6,14 @@ from .grouping import batch, grouping
 
 
 class Feedback:
-    def __init__(self, flags, *, group_size=None, preview=False):
+    def __init__(self, flags, *, group_size=None, preview=False, modules=None):
         self.flags = frozenset(flags)
-        if self.flags - {"grip", "group", "budget"}:
-            raise ValueError("HEXASHELL_FEEDBACK accepts grip,group,budget")
+        self.physical = None
+        if self.flags == {"physical"}:
+            from .physical import Physical
+            self.physical = Physical(modules)
+        elif self.flags - {"grip", "group", "budget"}:
+            raise ValueError("HEXASHELL_FEEDBACK accepts physical alone or grip,group,budget")
         if "group" in self.flags and (type(group_size) is not int or not 2 <= group_size <= 32):
             raise ValueError("group feedback requires HEXASHELL_GROUP_SIZE in 2..32")
         self.group_size = group_size if "group" in self.flags else None
@@ -21,8 +25,10 @@ class Feedback:
         self.last_note = None
 
     def settings(self):
-        return dict(flags=sorted(self.flags), preview=self.preview,
-                    group_size=self.group_size)
+        settings = {"flags": sorted(self.flags), "preview": self.preview, "group_size": self.group_size}
+        if self.physical and self.physical.modules:
+            settings["modules"] = sorted(self.physical.modules)
+        return settings
 
     def _grip(self, changes, visible):
         notes = {}
@@ -32,16 +38,16 @@ class Feedback:
             if kind == "shift":
                 if arm not in self.shifted and "shifted in the fingers" not in visible:
                     a, b = change["width_mm"]
-                    notes[arm] = ("shift", f"{arm} grip width changed from {a:g} to {b:g} mm. "
+                    notes[arm] = ("shift", (f"{arm} grip width changed from {a:g} to {b:g} mm. "
                                   "Object pose relative to the hand may have changed. "
-                                  "Recheck alignment before precise placement.")
+                                  "Recheck alignment before precise placement."))
                 self.shifted.add(arm)
             elif kind == "drop":
                 notes.pop(arm, None)
                 if "Dropped" not in visible and "slipped out" not in visible:
                     hand = f"{arm} hand" if arm else "gripper"
-                    notes[arm] = ("drop", f"The {hand} may have lost its grip. Placement is unverified. "
-                                  "Check the object location before deciding whether to regrasp.")
+                    notes[arm] = ("drop", (f"The {hand} may have lost its grip. Placement is unverified. "
+                                  "Check the object location before deciding whether to regrasp."))
             elif kind == "release":
                 self.shifted.discard(arm)
                 if arm in notes and notes[arm][0] == "shift":
@@ -53,9 +59,15 @@ class Feedback:
                     self.reported.discard("group")
         return " ".join(text for _, text in notes.values())
 
-    def evaluate(self, row, *, calls, visible, budget_s, turns_left, steps_left, ended=False):
-        """Update once per cell. Emit at most one type of note per reply."""
+    def evaluate(self, row, *, calls, visible, budget_s, turns_left, steps_left, ended=False, goals=None):
+        """Update once per cell. Physical observations are local to this cell."""
         step, turn = row["step"], row["turn"]
+        if self.physical:
+            text = self.physical.describe(row, visible, goals or [])
+            if text and not ended and turns_left > 0 and row["remaining_s"] != 0 and steps_left != 0:
+                row["feedback"] = {"kind": "physical", "text": text, "preview": self.preview}
+                return None if self.preview else text
+            return
         grip = self._grip(row["changes"], visible)
         if self.group_size:
             row["grouping"] = grouping(batch(row), self.group_size)
@@ -92,5 +104,5 @@ class Feedback:
         if "budget" in self.flags and seconds is not None:
             steps = "" if steps_left is None else f", {steps_left} steps"
             text += f" Remaining budget {seconds:.0f}s, {turns_left} replies{steps}."
-        row["feedback"] = dict(kind=kind, text=text, preview=self.preview)
+        row["feedback"] = {"kind": kind, "text": text, "preview": self.preview}
         return None if self.preview else text

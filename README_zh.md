@@ -11,6 +11,8 @@
   <a href="https://github.com/HexaFuture/HexaShell">💻 项目</a>
 </p>
 
+> [Native Lite 使用说明 · RoboDojo 查询、反馈与复测](docs/native_lite_overview_zh.md)
+
 <p align="center"><a href="README.md">English</a> · 简体中文</p>
 
 <p align="center"><img src="assets/paper-figure-1.png" alt="HexaShell 在四个仿真基准和真实机器人上的结果" width="960"></p>

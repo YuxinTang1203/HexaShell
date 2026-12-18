@@ -51,7 +51,7 @@ def fixture(idx, tmp):
     return ctx
 
 
-def trial(idx, enabled, tmp, live, *, saved=None):
+def trial(idx, enabled, tmp, live, *, saved=None, study=None):
     c = fixture(idx, tmp)
     t = c["t"]
     events = []
@@ -67,6 +67,8 @@ def trial(idx, enabled, tmp, live, *, saved=None):
     def dispatch(name, args, kw):
         if name in ("home", "both") or (name in ("goto", "gripper") and args[0] != "right"):
             raise CallFailed("RobotError", "right arm only")
+        if study is not None:
+            return study.dispatch(host, name, args, kw)
         return host.dispatch(name, args, kw)
 
     shadow = Shadow()
@@ -107,14 +109,16 @@ def trial(idx, enabled, tmp, live, *, saved=None):
     finally:
         runner.close()
     start = t.step
+    if study is not None:
+        study.start(host)
     # Use a fresh kernel, without variables or helpers from the setup cell.
     turns = []
     prompt = c["prompt"].replace("at most 3 Python cells", "at most 2 Python cells")
     messages = [{"role": "system", "content": prompt}]
-    runner = Kernel(tmp, dispatch, cpu_s=6)
+    runner = Kernel(tmp, dispatch, cpu_s=6, proxy=getattr(study, "proxy", "hexashell.robot.proxy"))
     feedback = "Continue the task from the current observation."
     try:
-        for n in (1, 2):
+        for n in getattr(study, "turns", (1, 2)):
             state = {
                 "step": t.step,
                 "arms": str(host.dispatch("state", (), {})),
@@ -142,7 +146,9 @@ def trial(idx, enabled, tmp, live, *, saved=None):
                     ],
                 }
             )
-            if saved is not None:
+            if study is not None:
+                row["code"] = study.reply(n, messages, c["ask"], row, t.history[start:], digest)
+            elif saved is not None:
                 row["code"] = saved["turns"][n - 1]["code"]
             else:
                 answer, row["usage"], row["model"] = c["ask"](messages)

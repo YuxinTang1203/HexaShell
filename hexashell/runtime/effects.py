@@ -2,6 +2,8 @@
 
 from math import dist, isfinite
 
+from .world import comparable
+
 
 def _part(receipt):
     if "reached" in receipt:
@@ -70,12 +72,19 @@ class Effects:
 
     def before(self, call, shadow):
         if call.get("name") in {"goto", "both", "gripper", "home", "wait"}:
-            self.actions.append(execution(call))
+            action = execution(call)
+            if call.get("expected"):
+                from .intent import compare
+
+                action["checks"] = [
+                    compare(call, shadow.hands, arm, goal) for arm, goal in call["expected"].items()
+                ]
+            self.actions.append(action)
         if "step_before" not in call or call["step_after"] <= call["step_before"]:
             return
         for key in shadow.current:
             track = shadow.tracks[key]
-            if track.report(True)["position"] == "observed":
+            if comparable(track.report(True)):
                 self.intervals[key] = {
                     "before": shadow.sightings[key],
                     "start": call["index"],
@@ -93,7 +102,10 @@ class Effects:
         if span is None:
             return
         before = span["before"]
-        status = track.report(current)["position"]
+        state = track.report(current)
+        status = state["position"]
+        if status == "observed" and not comparable(state):
+            status = "appearance_conflict"
         span["status"] = status
         row = {
             "handle": key,

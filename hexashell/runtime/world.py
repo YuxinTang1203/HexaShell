@@ -1,6 +1,6 @@
 """Passive observations per native handle. Physical continuity requires independent evidence."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import dist, isfinite
 
 
@@ -22,7 +22,9 @@ def appearance(reference, sample):
 class Track:
     # References point into evidence, never to simulator objects or mutable Thing instances.
     anchor: dict | None = None
-    first: dict | None = None
+    frame: tuple | None = None
+    readings: set = field(default_factory=set)
+    prior_position: dict | None = None
     conflict: bool = False
     visual: str = "unknown"
     repeat: bool = False
@@ -30,24 +32,44 @@ class Track:
     last_position: dict | None = None
     fields: dict | None = None
 
-    def observe(self, e, current):
+    review: dict | None = None
+
+    def observe(self, e, current, *, openvl=False):
+        self.review = None
         self.repeat = False
         self.visual = "unknown"
         self.fields = None
         if e.get("stale") or not e.get("found"):
-            self.reason = "stale" if e.get("stale") else "missing"
+            self.reason = "stale" if e.get("found") else "missing"
             return
         center = e.get("center")
         if not e.get("seq") or e.get("step") is None:
             self.reason = "unversioned"
             return
+        frame = e["seq"], e["step"]
+        if frame != self.frame:
+            self.frame = frame
+            self.readings.clear()
+            self.conflict = False
+            self.prior_position = self.last_position
         self.fields = attributes(e)
         sample = e.get("rgb_iqr", {})
-        if self.anchor:
+        live = e.get("visual_sample")
+        if live and self.anchor and self.anchor.get("visual_sample") and live.seq != self.anchor["seq"]:
+            from .research.openvl import compare
+            self.review = compare(self.anchor["visual_sample"], live)
+            self.visual = {"consistent": "compatible", "conflict": "changed"}.get(self.review["status"], "unknown")
+            yaw, previous = e.get("yaw"), self.anchor.get("yaw")
+            if yaw is not None and previous is not None and not (e.get("round") or self.anchor.get("round")):
+                self.review["yaw_delta_deg"] = round((yaw - previous + 90) % 180 - 90, 2)
+        elif self.anchor and not live:
             self.visual = appearance(self.anchor["rgb_iqr"], sample)
+        if self.anchor and openvl and sample:
+            from .research.openvl import review
+            self.review = review(self.anchor, e)
         if (
             e.get("warning")
-            or len(e.get("views") or []) == 1
+            or len(set(e.get("views") or [])) == 1
             or not center
             or len(center) != 3
             or not all(map(isfinite, center))
@@ -56,23 +78,32 @@ class Track:
             return
         uninterrupted = current and self.reason is None
         self.reason = None
-        old = self.first
-        if old is None or (old["seq"], old["step"]) != (e["seq"], e["step"]):
-            self.first = e
-            self.conflict = False
-        else:
-            errors = old.get("err_mm"), e.get("err_mm")
-            if all(x is not None and isfinite(x) and x >= 0 for x in errors):
-                self.conflict |= dist(old["center"], center) * 1000 > sum(errors)
-                self.repeat = uninterrupted and not self.conflict
-            elif dist(old["center"], center) > 0:
-                self.reason = "unresolved"
-                return
-        if not self.conflict:
-            self.last_position = {k: e[k] for k in ("seq", "step", "center")}
-        elif self.last_position and self.last_position["seq"] == e["seq"]:
-            self.last_position = None
-        if self.anchor is None and sample and not self.conflict:
+        # Compare distinct fits within this frame. Agreement with a central
+        # first reading does not imply agreement between the two extremes.
+        error = e.get("err_mm")
+        if error is not None and (not isfinite(error) or error < 0):
+            error = None
+        unresolved = False
+        for other, bound in self.readings:
+            if error is None or bound is None:
+                unresolved |= tuple(center) != other
+            elif dist(other, center) * 1000 > error + bound:
+                self.conflict = True
+                break
+        if self.conflict:
+            self.last_position = self.prior_position
+            if self.anchor and (self.anchor["seq"], self.anchor["step"]) == frame:
+                self.anchor = None
+                self.review = None
+                self.visual = "unknown"
+            return
+        if unresolved:
+            self.reason = "unresolved"
+            return
+        self.repeat = uninterrupted and bool(self.readings)
+        self.readings.add((tuple(center), error))
+        self.last_position = {k: e[k] for k in ("seq", "step", "center")}
+        if self.anchor is None and (sample or live):
             self.anchor = e
 
     def report(self, current):
@@ -83,6 +114,7 @@ class Track:
         if fields and reason in ("position_conflict", "unresolved"):
             fields.update(xy=reason, z=reason)
         return {
+            **({"openvl": self.review} if current and self.review else {}),
             "attributes": fields,
             "position": reason or "observed",
             "last_position": self.last_position,
@@ -93,9 +125,37 @@ class Track:
         }
 
 
+def comparable(state):
+    """A position can be measured while its association is disputed."""
+    return state["position"] == "observed" and state["appearance"] not in ("mixed", "changed")
+
+
+def sample(row, handle, *, partial=False):
+    """One source of freshness for physical estimates and their raw components."""
+    key = str(handle)
+    m = row["last_seen"].get(key)
+    state = row["world"].get(key)
+    if not m or not state or not state["attributes"] or not m.get("seq") or m["step"] != row["step"]:
+        return None
+    if state["position"] not in ("observed", "weak"):
+        return None
+    if not partial and (not comparable(state) or len(set(m.get("views") or [])) < 2):
+        return None
+    xyz = m.get("center")
+    if xyz and len(xyz) == 3 and all(isfinite(v) for v in xyz):
+        return m
+
+
+def same_frame(a, b):
+    if (a["seq"], a["step"]) != (b["seq"], b["step"]):
+        return False
+    left, right = a.get("frame_ids") or {}, b.get("frame_ids") or {}
+    return all(not left[k] or not right[k] or left[k] == right[k] for k in left.keys() & right.keys())
+
+
 def attributes(e):
     """Sources of current estimates. A single-view fit projects using a height and a floor."""
-    single = len(e.get("views") or []) == 1
+    single = len(set(e.get("views") or [])) == 1
     quality = "weak" if e.get("warning") else "observed"
     fit = "conditional" if single else quality
     height = fit
@@ -110,7 +170,7 @@ def attributes(e):
         "footprint": fit if len(size) >= 2 and all(isfinite(x) and x > 0 for x in size[:2]) else "unknown",
         "height": height if len(size) == 3 and isfinite(size[2]) and size[2] > 0 else "unknown",
         "yaw": fit if yaw is not None and isfinite(yaw) else "unknown",
-        "rgb": "sampled" if e.get("rgb_iqr") else "unknown",
+        "rgb": "sampled" if e.get("rgb_iqr") or e.get("visual_sample") else "unknown",
     }
 
 

@@ -50,8 +50,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("episode", type=Path)
     parser.add_argument("--group-size", type=int)
+    parser.add_argument("--physical", action="store_true", help="preview descriptive physical feedback")
     args = parser.parse_args()
-    flags = ["grip", "budget"]
+    if args.physical and args.group_size:
+        parser.error("--physical and --group-size are mutually exclusive")
+    flags = ["physical"] if args.physical else ["grip", "budget"]
     if args.group_size:
         flags.append("group")
     for note in replay_notes(args.episode, flags, args.group_size):

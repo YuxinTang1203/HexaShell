@@ -29,6 +29,7 @@ class RoboDojoSession(Session):
         self.first: Snapshot | None = None
         self.rec = None
         self.observer = None
+        self.queries = None
 
     # -- lifetime ------------------------------------------------------------------------------
     def open(self, settings, rec, attach: Attach) -> None:
@@ -41,6 +42,20 @@ class RoboDojoSession(Session):
         scene = self._scene(settings)
         if settings.two_hands:
             self.proxy = "hexashell.robot.both_proxy"  # the kernel starts after open()
+        if self.observer and self.observer.physical and not self.observer.feedback.preview:
+            self.proxy = ("hexashell.robot.physical_both_proxy" if settings.two_hands
+                          else "hexashell.robot.physical_proxy")
+        import os
+        # Keep observer experiments isolated and allow an explicit empty native control.
+        names = os.getenv("HEXASHELL_QUERIES", "" if self.observer else "openvl,gaph").strip()
+        if names:
+            if self.observer:
+                raise ValueError("Run query-only trials with HEXASHELL_FEEDBACK and HEXASHELL_SHADOW disabled")
+            from ..runtime.queries import Queries
+            self.queries = Queries(names)
+            family = "gaph" if "gaph" in self.queries.modules else "query"
+            self.proxy = f"hexashell.robot.{family}{'_both' if settings.two_hands else ''}_proxy"
+            rec.event({"kind":"query_config","modules":sorted(self.queries.modules)})
         self.host = RobotHost(self.bridge, first, scene=scene, log=self._event if self.observer else rec.event, attach=attach,
                               on_step=self._log_state, speed=speed_named(settings.motion),
                               two_hands=settings.two_hands)
@@ -86,10 +101,32 @@ class RoboDojoSession(Session):
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
         if self.observer is not None and self.observer.active:
             return self.observer.dispatch(self.host, name, args, kwargs)
-        return self.host.dispatch(name, args, kwargs)
+        if self.queries and name == "query":
+            from ..kernel.host import CallFailed
+            from ..runtime.records import _plain
+            try:
+                response = _plain(self.queries.ask(self.host.snap, *args, **kwargs))
+            except (ValueError, TypeError) as exc:
+                raise CallFailed("RobotError", str(exc)) from exc
+            self.rec.event({"kind":"module_query","module":args[0],"ids":args[1:],"options":kwargs,"response":response})
+            return response
+        result = self.host.dispatch(name, args, kwargs)
+        if self.queries and name == "measure":
+            try:
+                self.queries.observe(result,self.host.snap,self.host.scene)
+            except Exception as exc:
+                self.queries.shadow.current.clear()
+                self.rec.event({"kind":"query_capture_error","error":str(exc)})
+        return result
 
     def card(self, settings) -> tuple[str, dict]:
-        return cards.task_card(self.first, with_ladder=settings.ladder, with_skill=settings.skills)
+        text, used = cards.task_card(self.first, with_ladder=settings.ladder, with_skill=settings.skills)
+        if self.observer and self.observer.physical and not self.observer.feedback.preview:
+            from ..runtime.physical import GUIDE
+            text += "\n" + GUIDE + "\n"
+        if self.queries:
+            text += "\n" + self.queries.api_guide + "\n"
+        return text, used
 
     def start_pictures(self) -> list[tuple[str, np.ndarray]]:
         return [(cam, self.first.images[cam]) for cam in CAMERAS if cam in self.first.images]

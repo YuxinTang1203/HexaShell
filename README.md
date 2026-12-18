@@ -11,6 +11,8 @@
 </p>
 
 <p align="center">English · <a href="README_zh.md">简体中文</a></p>
+> [Native Lite guide (中文) · RoboDojo queries, feedback and testing](docs/native_lite_overview_zh.md)
+
 
 <p align="center"><img src="assets/paper-figure-1.png" alt="HexaShell on four simulated benchmarks and real robots" width="960"></p>
 

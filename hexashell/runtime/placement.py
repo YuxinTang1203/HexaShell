@@ -1,6 +1,9 @@
 """Offline geometry for two rectangular blocks. Never infer identity or stability."""
 
-from math import cos, dist, hypot, isfinite, radians, sin
+from math import dist, hypot, isfinite, radians, sin
+
+
+from .research.gaph import margin as _margin
 
 
 def _valid(m):
@@ -15,21 +18,6 @@ def _valid(m):
             for k in ("center", "size")
         )
         and min(m["size"]) > 0
-    )
-
-
-def _margin(obj, base, current, anchor):
-    """Project the measured upper rectangle on both base axes. Yaw is the short axis."""
-    angle = radians(base["yaw"])
-    delta = radians(current["yaw"] - base["yaw"])
-    dx, dy = (a - b for a, b in zip(current["center"][:2], anchor["center"][:2]))
-    short_offset = abs(dx * cos(angle) + dy * sin(angle))
-    long_offset = abs(dy * cos(angle) - dx * sin(angle))
-    c, s = abs(cos(delta)), abs(sin(delta))
-    length, width = obj["size"][:2]
-    return min(
-        (base["size"][0] - c * length - s * width) / 2 - long_offset,
-        (base["size"][1] - s * length - c * width) / 2 - short_offset,
     )
 
 

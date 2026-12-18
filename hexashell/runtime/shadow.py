@@ -29,7 +29,7 @@ class Shadow:
         self.changes = []
         self.last_grasp = None
 
-    def event(self, e):
+    def event(self, e, *, openvl=False):
         kind = e["kind"]
         if e.get("dry_run"):
             return
@@ -39,12 +39,16 @@ class Shadow:
             if not e.get("id"):
                 return
             key = str(e["id"])
-            self.tracks.setdefault(key, Track()).observe(e, key in self.current)
+            self.tracks.setdefault(key, Track()).observe(e, key in self.current, openvl=openvl)
             if not e.get("found"):
                 self.current.discard(key)
                 return
             fields = ("center", "size", "views", "warning", "step", "seq", "frame_ids", "yaw", "on", "err_mm")
             item = {k: e.get(k) for k in fields}
+            if e.get("framing"):
+                item["framing"] = e["framing"]
+            if e.get("round") is not None:
+                item["round"] = e["round"]
             old = self.sightings.get(key, {})
             if key not in self.current or any(old.get(k) != v for k, v in item.items()):
                 self.changed = True
@@ -131,6 +135,7 @@ class Shadow:
         """Apply a recorded cell in call order, identically online and offline."""
         if packet["version"] != 1:
             raise ValueError("unsupported evidence version")
+        physical = feedback.physical if feedback else None
         for call in packet["calls"]:
             if call["index"] != self.last_index + 1:
                 raise ValueError("missing or reordered robot call")
@@ -140,6 +145,7 @@ class Shadow:
             self.effects.before(call, self)
             if call["seq_before"] != call["seq_after"] or call["pictures_behind"]:
                 self.current.clear()
+            first_change = len(self.changes)
             for event in call["events"]:
                 if event["kind"] == "measure":
                     stale = (
@@ -148,10 +154,15 @@ class Shadow:
                         or event["step"] != call["step_after"]
                     )
                     event = dict(event, stale=bool(stale))
-                self.event(event)
+                self.event(event, openvl=bool(physical and "openvl" in physical.modules))
+                if physical and physical.geometry:
+                    physical.geometry.observe(event, self.tracks)
                 if event["kind"] == "measure" and event.get("id"):
                     key = str(event["id"])
                     self.effects.observe(key, self.tracks[key], key in self.current, event, self.last_index)
+            if feedback and feedback.physical:
+                for change in self.changes[first_change:]:
+                    change["call"] = call["index"]
             self.grasps = carry_history(self.grasps, call)
             self.hands = call["hands"].copy()
             self.candidates = {
@@ -174,7 +185,7 @@ def replay(folder, *, group_size=None):
                 if feedback is None and packet["feedback"]:
                     from .feedback import Feedback
 
-                    feedback = Feedback(**packet["feedback"])
+                    feedback = Feedback(**{"modules": [], **packet["feedback"]})
                 row, _ = shadow.reduce(packet, feedback)
                 if group_size is not None:
                     row["grouping"] = grouping(batch(row), group_size)

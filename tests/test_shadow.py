@@ -10,7 +10,8 @@ from hexashell.runtime.evidence import Observer
 from hexashell.runtime.shadow import Shadow, replay
 
 
-def test_native_parity():
+def test_native_parity(monkeypatch):
+    monkeypatch.setenv("HEXASHELL_QUERIES", "")
     script = [
         [fakes.python_call("print(robot.goto('right', (0.15, -0.15, 0.95), pitch=90))")],
         [fakes.python_call("print(robot.gripper('right', 'close'))")],

@@ -62,15 +62,38 @@ def _appearance(thing, snap):
     return result
 
 
-def measure(thing, snap=None, scene=None):
+def _framing(thing, valid, scene):
+    """Only inspect masks already validated against the measurement and snapshot."""
+    from math import atan2, degrees, hypot, isfinite
+
+    result = {}
+    cache = getattr(scene, "_views", None)
+    views = cache[1] if cache and cache[0] == thing.seq else {}
+    for name in valid:
+        pixels = thing.masks[name].pixels
+        borders = (pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1])
+        edges = [side for side, line in zip(("top", "bottom", "left", "right"), borders) if line.any()]
+        result[name] = {"edges": edges}
+        view = views.get(name)
+        if view is not None and thing.center_xyz is not None:
+            x, y, z = view.camera.position - np.asarray(thing.center_xyz)
+            angle = degrees(atan2(hypot(x, y), z))
+            if isfinite(angle):
+                result[name]["from_vertical_deg"] = round(angle, 1)
+    return result
+
+
+def measure(thing, snap=None, scene=None, *, framing=False, appearance=True):
     record = scene.records.get(thing.id) if scene is not None else None
     # Scene stores a height for single-view fits only when it used the prior height.
     retained = None
     if len(thing.views) == 1 and record is not None and record.thing is thing:
         retained = record.height is not None
+    rgb = _appearance(thing, snap) if appearance else {}
     return {
         "kind": "measure",
-        "rgb_iqr": _appearance(thing, snap),
+        "rgb_iqr": rgb,
+        **({"framing": _framing(thing, rgb, scene)} if framing and rgb else {}),
         "retained_height": retained,
         "id": thing.id,
         "found": thing.found,
@@ -81,6 +104,7 @@ def measure(thing, snap=None, scene=None):
         "center": thing.center_xyz,
         "size": thing.size,
         "yaw": thing.grip_yaw,
+        "round": getattr(thing, "round", None),
         "on": thing.on,
         "err_mm": thing.err_mm,
         "warning": thing.warning,
@@ -109,6 +133,9 @@ class Observer:
     def __init__(self, records, feedback=None):
         self.records = records
         self.feedback = feedback
+        self.physical = bool(feedback and feedback.physical)
+        self.goals = []
+        self.pending = {}
         self.shadow = Shadow()
         self.active = True
         self.index = 0
@@ -135,6 +162,26 @@ class Observer:
             self.events.append(record)
 
     def dispatch(self, host, name, args, kwargs):
+        if self.physical and name in ("track", "expect", "recent"):
+            if host.over():
+                raise Stop(host.over_reason())
+            from .physical import GUIDE, _handle, resolve
+
+            if name == "recent":
+                return _plain(self.feedback.physical.recent())
+            if name == "expect":
+                intent, arm, target = args
+                if intent not in ("grasp", "carry", "release") or arm not in ("left", "right") or (
+                    target is not None and not _handle(target)
+                ):
+                    raise CallFailed("RobotError", GUIDE)
+                self.pending[arm] = (intent, target)
+                return None
+            goals = resolve(args, kwargs)
+            if goals is None:
+                raise CallFailed("RobotError", GUIDE)
+            self.goals = _plain(goals)
+            return None
         before = host.snap
         result = error = None
         try:
@@ -154,7 +201,7 @@ class Observer:
                 after = host.snap
                 self.index += 1
                 if isinstance(result, Thing):
-                    self.events.append(measure(result, after, host.scene))
+                    self.events.append(measure(result, after, host.scene, framing=self.physical))
                 preview = bool(kwargs.get("dry_run"))
                 self.calls.append(
                     _plain(
@@ -174,6 +221,12 @@ class Observer:
                         }
                     )
                 )
+                if self.pending:
+                    from .intent import consume
+
+                    expected = consume(self.pending, name, args, kwargs)
+                    if expected:
+                        self.calls[-1]["expected"] = _plain(expected)
                 self.events = []
             except Exception:  # noqa: BLE001 - the observer must not mask a native outcome
                 self.disable()
@@ -187,6 +240,12 @@ class Observer:
             context["visible"] = " ".join(
                 s for s in ("Dropped", "slipped out", "shifted in the fingers") if s in visible
             )
+            if self.physical:
+                self.pending.clear()
+                context["goals"] = self.goals
+                for cue in ("BLOCKED", "short of target", "Grip left:", "Grip right:"):
+                    if cue in visible:
+                        context["visible"] += " " + cue
             packet = {
                 "version": 1,
                 "cell": cell,
@@ -198,9 +257,11 @@ class Observer:
                 "feedback": self.feedback.settings() if self.feedback else None,
             }
             self.calls = []
-            self.records.evidence(packet)
+            if self.records is not None:
+                self.records.evidence(packet)
             row, note = self.shadow.reduce(packet, self.feedback)
-            self.records.shadow_cell(row)
+            if self.records is not None:
+                self.records.shadow_cell(row)
             return note
         except Exception:  # noqa: BLE001 - the observer must not mask a native outcome
             self.disable()

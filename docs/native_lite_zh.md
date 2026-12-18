@@ -1,5 +1,7 @@
 # 原生 HexaShell 的后台记录
 
+[启用物理反馈与可选条件跟踪](physical_feedback_zh.md)
+
 分支 `codex/native-lite` 从 `7988c6a` 建立。第一阶段只采集证据。沿用原生 RoboDojo 的提示、工具、视觉、控制和预算规则。未合入课题组 API 补丁或 Native V2。
 
 默认关闭。给原启动命令设置环境变量 `HEXASHELL_SHADOW=1` 后，每次 Python 单元执行结束时向本局目录追加一行 `shadow.jsonl`。记录出错时停用本局的附加记录并写诊断日志。同步写文件会消耗少量时间，暂未测量长局开销。

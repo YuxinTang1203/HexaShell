@@ -174,7 +174,9 @@ class Episode:
                 feedback = Feedback([f.strip() for f in flags.split(",")],
                                     group_size=int(size) if size else None,
                                     preview=os.environ.get("HEXASHELL_FEEDBACK_PREVIEW") == "1")
-            self.observer = session.observer = Observer(self.rec, feedback)
+            # Feedback can run in memory. Preview still needs a destination for its notes.
+            archive = os.environ.get("HEXASHELL_SHADOW") != "0" or (feedback and feedback.preview)
+            self.observer = session.observer = Observer(self.rec if archive else None, feedback)
         self.t0 = time.monotonic()
         # the budget is the agent's own time, from when the episode is open (a simulator may take minutes
         # to start): what gateway failures cost is given back, up to one more budget, so this is the
@@ -242,7 +244,8 @@ class Episode:
         else:
             raise ValueError(f"unknown api {s.api!r}: use openai or anthropic")
         self.kernel = Kernel(self.rec.workspace, session.dispatch, cpu_s=s.cell_cpu_s, idle_s=s.cell_idle_s,
-                             total_s=s.cell_total_s, proxy=session.proxy, log=self.rec.event)
+                             total_s=s.cell_total_s, proxy=session.proxy, log=self.rec.event,
+                             openvl=bool(getattr(session, "queries", None) and "openvl" in session.queries.modules))
         self.kernel.start()
         text, self.used = session.card(s)
         text += (f"\nYou have up to {s.max_turns} replies and {s.budget_s / 60:.0f} minutes for this episode; "
@@ -599,6 +602,7 @@ class Episode:
             s["show_time"] = True
         if self.observer and self.observer.feedback:
             s["feedback"] = self.observer.feedback.settings()
+            s["shadow_archive"] = self.observer.records is not None
         if self.gateway is not None:
             s["sent"] = self.gateway.settings()  # what every request carried
         return s

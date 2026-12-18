@@ -92,6 +92,7 @@ def test_disabled_and_preview():
 
 
 def test_end_to_end(monkeypatch):
+    monkeypatch.setenv("HEXASHELL_QUERIES", "")
     from hexashell.xpl.session import RoboDojoSession
 
     original = RoboDojoSession._event
