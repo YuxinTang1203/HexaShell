@@ -63,9 +63,13 @@ class Shadow:
         return row
 
 
-def replay(folder):
+def replay(folder, *, group_size=None):
     """Approximate cell boundaries from logged times. Never read the verdict."""
     shadow = Shadow()
+    observer = None
+    if group_size is not None:
+        from .grouping import GroupObserver
+        observer = GroupObserver(group_size)
     with (folder / "events.jsonl").open() as events, (folder / "cells.jsonl").open() as cells:
         records = map(json.loads, events)
         e = next(records, None)
@@ -73,12 +77,19 @@ def replay(folder):
             c = json.loads(line)
             while e is not None and e["t"] <= c["t"]:
                 shadow.event(e)
+                if observer:
+                    observer.event(e)
                 e = next(records, None)
-            yield shadow.snapshot(c["cell"], c["turn"], c["step_after"])
+            row = shadow.snapshot(c["cell"], c["turn"], c["step_after"])
+            if observer:
+                row["grouping"] = observer.snapshot()
+            yield row
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("episode", type=Path)
-    for row in replay(parser.parse_args().episode):
+    parser.add_argument("--group-size", type=int, help="only for one group of target objects, no distractors")
+    args = parser.parse_args()
+    for row in replay(args.episode, group_size=args.group_size):
         print(json.dumps(row))
