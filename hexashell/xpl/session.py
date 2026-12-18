@@ -18,6 +18,11 @@ from ..state import CAMERAS, Snapshot, parse_obs
 from .bridge import Bridge
 
 
+FRESHNESS_GUIDE = ("robot.things lists saved measurements. Each Thing has .last_seen_step and .current "
+                   "(same synchronized frame as now). Old coordinates remain readable. "
+                   "robot.measure(thing) returns a new measurement. robot.state().step is the current step.")
+
+
 class RoboDojoSession(Session):
     bench = "robodojo"
     proxy = "hexashell.robot.proxy"
@@ -47,7 +52,7 @@ class RoboDojoSession(Session):
                           else "hexashell.robot.physical_proxy")
         import os
         # Keep observer experiments isolated and allow an explicit empty native control.
-        names = os.getenv("HEXASHELL_QUERIES", "" if self.observer else "openvl,gaph").strip()
+        names = os.getenv("HEXASHELL_QUERIES", "" if self.observer else "openvl,gaph,pos").strip()
         if names:
             if self.observer:
                 raise ValueError("Run query-only trials with HEXASHELL_FEEDBACK and HEXASHELL_SHADOW disabled")
@@ -110,7 +115,28 @@ class RoboDojoSession(Session):
                 raise CallFailed("RobotError", str(exc)) from exc
             self.rec.event({"kind":"module_query","module":args[0],"ids":args[1:],"options":kwargs,"response":response})
             return response
-        result = self.host.dispatch(name, args, kwargs)
+        if (self.queries and (self.queries.pos or self.queries.identity) and name in ("goto", "both", "gripper", "wait", "home")
+                and not kwargs.get("dry_run")):
+            before = self.host.snap.step
+            result = error = None
+            try:
+                result = self.host.dispatch(name, args, kwargs)
+                return result
+            except Exception as exc:
+                error = getattr(exc, "kind", type(exc).__name__)
+                raise
+            finally:
+                try:
+                    if self.queries.pos:
+                        self.queries.pos.record(self.host, name, args, kwargs, before, result, error)
+                    if self.queries.identity and self.host.snap.step != before:
+                        self.queries.identity.motion(result)
+                except Exception as exc:
+                    self.rec.event({"kind":"query_capture_error","error":str(exc)})
+        if self.queries and name == "measure" and "openvl" in self.queries.modules:
+            result = self.queries.measure_native(self.host, args, kwargs, self.rec.event)
+        else:
+            result = self.host.dispatch(name, args, kwargs)
         if self.queries and name == "measure":
             try:
                 self.queries.observe(result,self.host.snap,self.host.scene)
@@ -119,8 +145,13 @@ class RoboDojoSession(Session):
                 self.rec.event({"kind":"query_capture_error","error":str(exc)})
         return result
 
+    def observation_frame(self):
+        snap = self.host.snap
+        return snap.seq, snap.step, snap.pictures_behind
+
     def card(self, settings) -> tuple[str, dict]:
         text, used = cards.task_card(self.first, with_ladder=settings.ladder, with_skill=settings.skills)
+        text += "\n" + FRESHNESS_GUIDE + "\n"
         if self.observer and self.observer.physical and not self.observer.feedback.preview:
             from ..runtime.physical import GUIDE
             text += "\n" + GUIDE + "\n"

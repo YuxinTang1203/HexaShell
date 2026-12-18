@@ -64,10 +64,12 @@ Dispatch = Callable[[str, tuple, dict], Any]
 
 class Kernel:
     def __init__(self, workspace: Path, dispatch: Dispatch, *, cpu_s: float = 120.0, idle_s: float = 150.0,
-                 total_s: float = 1800.0, python: str | None = None, proxy: str = DEFAULT_PROXY, openvl: bool = False,
+                 total_s: float = 1800.0, python: str | None = None, proxy: str = DEFAULT_PROXY, openvl: bool = False, pos: bool = False,
+                 observation_frame: Callable[[], tuple] | None = None,
                  log: Callable[[dict], None] | None = None):
         self.workspace = Path(workspace).resolve()
         self.dispatch = dispatch
+        self.observation_frame = observation_frame
         self.cpu_s = cpu_s
         self.idle_s = idle_s
         self.total_s = total_s
@@ -76,6 +78,7 @@ class Kernel:
             raise ValueError(f"the robot proxy must be a module of the hexashell package, not {proxy!r}")
         self.proxy = proxy
         self.openvl = openvl
+        self.pos = pos
         self.log = log or (lambda event: None)
         self.proc: subprocess.Popen | None = None
         self.conn: Connection | None = None
@@ -84,6 +87,11 @@ class Kernel:
         self.stopped = False
 
     # -- process -----------------------------------------------------------------------------------
+    def _reply(self, *parts):
+        # Piggyback on the existing reply, including partial motions ending in an error.
+        frame = self.observation_frame() if self.observation_frame else None
+        wire.send(self.conn, (*parts, frame))
+
     def start(self) -> None:
         self.close()
         self.workspace.mkdir(parents=True, exist_ok=True)
@@ -97,6 +105,8 @@ class Kernel:
             "MKL_NUM_THREADS": "2",
             "TMPDIR": str(self.workspace),
         }
+        if self.pos:
+            env["HEXASHELL_POS"] = "1"
         if self.openvl:
             env["HEXASHELL_OPENVL"] = "1"
         self.proc = subprocess.Popen(
@@ -212,7 +222,7 @@ class Kernel:
             record = {"name": str(name), "t": round(t_call - t0, 3), "args": brief(args, kwargs)}
             try:
                 value = self.dispatch(str(name), tuple(args), dict(kwargs))
-                wire.send(self.conn, ("result", call_id, value))
+                self._reply("result", call_id, value)
             except Stop as exc:
                 stop_reason = str(exc) or "the episode is over"
                 record["stop"] = stop_reason
@@ -220,12 +230,12 @@ class Kernel:
                 wire.send(self.conn, ("stop", stop_reason))
             except CallFailed as exc:
                 record["error"] = f"{exc.kind}: {exc.text}"[:300]
-                wire.send(self.conn, ("error", call_id, exc.kind, exc.text))
+                self._reply("error", call_id, exc.kind, exc.text)
             except Exception as exc:  # noqa: BLE001 - a bug on our side must not end the episode
                 text = f"robot.{name} failed inside the robot software: {type(exc).__name__}: {exc}"
                 record["error"] = text[:300]
                 record["traceback"] = traceback.format_exc()[-4000:]
-                wire.send(self.conn, ("error", call_id, "RobotError", text))
+                self._reply("error", call_id, "RobotError", text)
             record["s"] = round(time.monotonic() - t_call, 3)
             calls.append(record)
             last = time.monotonic()

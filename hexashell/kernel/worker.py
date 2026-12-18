@@ -103,6 +103,7 @@ class Worker:
         self.cpu_s = cpu_s
         self.cell_index = 0
         self.call_id = 0
+        self._frame = []  # One shared timestamp, including Things kept by earlier cells.
         from ..robot.proxy import Blocked, Dropped, NotExecuted, RobotError
         from ..robot.results import NotFound
 
@@ -116,6 +117,9 @@ class Worker:
         if os.getenv("HEXASHELL_OPENVL") == "1":
             from ..robot.query_proxy import OpenVL
             self.ns["openvl"] = OpenVL(robot)
+        if os.getenv("HEXASHELL_POS") == "1":
+            from ..robot.query_proxy import PoS
+            self.ns["pos"] = PoS(robot)
         if hasattr(api, "Gaph"):
             self.ns["gaph"] = api.Gaph(robot)
         self.ns["__builtins__"]["help"] = _help
@@ -125,7 +129,7 @@ class Worker:
     # -- robot calls -----------------------------------------------------------------------------
     def _rpc(self, name, args, kwargs):
         from ..robot.proxy import Blocked, Dropped, NotExecuted, RobotError
-        from ..robot.results import NotFound
+        from ..robot.results import NotFound, Thing, ThingList
 
         # robot calls do not count against the cell's computing time, and a timer signal must not
         # fall between a request and its answer
@@ -141,9 +145,19 @@ class Worker:
                     raise EpisodeStopped(msg[1])
                 if kind not in ("result", "error") or msg[1] != call_id:
                     continue  # an answer to a call that was interrupted earlier
+                frame = msg[-1]
+                if frame is not None:
+                    self._frame[:] = frame
                 if kind == "result":
-                    return msg[2]
-                _, _, etype, text = msg
+                    value = msg[2]
+                    if frame is not None:
+                        if isinstance(value, Thing):
+                            value._frame = self._frame
+                        elif isinstance(value, ThingList):
+                            for thing in value:
+                                thing._frame = self._frame
+                    return value
+                _, _, etype, text, _ = msg
                 if etype == "NotFound":
                     raise NotFound(text)
                 if etype == "NotExecuted":

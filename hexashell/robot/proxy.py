@@ -150,7 +150,7 @@ class Robot:
 
     @property
     def things(self):
-        """Every object measured so far in this episode (latest measurement of each)."""
+        """Latest saved measurement per object. Check .current and .last_seen_step for freshness."""
         return self._call("things", (), {})
 
     def __repr__(self) -> str:

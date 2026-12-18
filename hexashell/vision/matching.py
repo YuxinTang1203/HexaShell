@@ -165,6 +165,18 @@ def choose(found: list[Candidate]) -> Candidate | None:
     return max(near, key=lambda c: c.rank)
 
 
+def conflicting_hues(a, b):
+    """Detect incompatible hues or severe loss of saturation, ignoring lightness."""
+    if a is None or b is None:
+        return False
+    x, y = (np.asarray(lab[1:], float) - 128. for lab in (a, b))
+    nx, ny = np.linalg.norm(x), np.linalg.norm(y)
+    return np.linalg.norm(x - y) >= 65 and (
+        (min(nx, ny) >= 32 and x @ y < .5 * nx * ny)
+        or (max(nx, ny) >= 60 and min(nx, ny) < .28 * max(nx, ny))
+    )
+
+
 class Matcher:
     """Finds an object outlined in one picture in other pictures.
 
@@ -174,7 +186,8 @@ class Matcher:
     """
 
     def __init__(self, segment: Callable, first: Sight, colour: np.ndarray | None, *, text: str | None = None,
-                 floor: float = TABLE_Z, text_min_score: float = 0.1):
+                 floor: float = TABLE_Z, text_min_score: float = 0.1, check_hue: bool = False):
+        self.check_hue = check_hue
         self.segment = segment
         self.first = first
         self.colour = colour
@@ -199,7 +212,12 @@ class Matcher:
             c = Candidate(view.cam, m, float(seg.score), how)
             a = hull.agreement(self.first, Sight(view.cam, view.camera, m, blind, self.first.table), self.floor)
             c.inside, c.seen, c.cover, c.depth = a.inside, a.seen, a.cover, a.depth
-            c.colour_gap = colour_gap(self.colour, colour_of(view.lab, m, blind))
+            colour = colour_of(view.lab, m, blind)
+            # Filter before the early-stop test so another ray can still find
+            # the real counterpart. Never discard a user-specified mask pair.
+            if self.check_hue and conflicting_hues(self.colour, colour):
+                continue
+            c.colour_gap = colour_gap(self.colour, colour)
             found.append(c)
 
     def find_in(self, view, *, text_found=None, clicks=()) -> Candidate | None:

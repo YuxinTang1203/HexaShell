@@ -17,7 +17,7 @@ def test_native_calls(monkeypatch, modules):
     monkeypatch.delenv("HEXASHELL_QUERIES", raising=False)
     override = {} if modules is None else {"HEXASHELL_QUERIES": modules}
     if modules is None:
-        modules = "openvl,gaph"
+        modules = "openvl,gaph,pos"
     table = fakes.FakeTable(
         [
             fakes.Box(
@@ -48,6 +48,7 @@ def test_native_calls(monkeypatch, modules):
     ]
     options = {"openvl": "a", "gaph": "a,b,offset=(0.01,0),yaw=45", "pos": "a,b"}
     selected = modules.split(",") if modules else []
+    code += ["assert a.current and b.current and a.last_seen_step==0"]
     if "openvl" in selected:
         code[1] = "b=openvl.find('blue block')"
         code += [
@@ -56,7 +57,18 @@ def test_native_calls(monkeypatch, modules):
         ]
 
     code += [f"print(robot.query('{k}',{options[k]}))" for k in selected]
+    if "pos" in selected:
+        code += ["assert pos.remember('stack',objects=[a,b])['goal']=='stack'"]
     code += ["robot.wait(2)"]
+    code += [
+        "assert not a.current and a.last_seen_step == 0 and robot.state().step == 2",
+        "assert not robot.things[0].current",
+    ]
+    if "pos" in selected:
+        code += [
+            "assert pos.check()[0]['current']=='unknown'",
+            "assert pos.history()[0]['action']=='wait'",
+        ]
 
     code += [f"print(robot.query('{k}',{options[k]}))" for k in selected]
     if "gaph" in selected:
@@ -83,11 +95,13 @@ def test_native_calls(monkeypatch, modules):
     assert table.step == 3, (folder, (folder / "cells.jsonl").read_text()[:850])
     assert [e["module"] for e in queries] == (
         ["gaph"] * 3 if "gaph" in selected else []
-    ) + (["openvl"] * 2 if "openvl" in selected else []) + selected * 2
+    ) + (["openvl"] * 2 if "openvl" in selected else []) + selected + (
+        ["pos"] * 3 if "pos" in selected else []
+    ) + selected
     assert sum(e["kind"] == "measure" for e in events) == 3
     prompt = (folder / "prompt.md").read_text()
     assert ("gaph.grasp(" in prompt) == ("gaph" in selected)
-    assert ("robot.query(" in prompt) == ("pos" in selected)
+    assert ("pos.remember(" in prompt) == ("pos" in selected)
     after = {e["module"]: e["response"] for e in queries[len(selected) :]}
     if "openvl" in after:
         assert not after["openvl"]["current"]
@@ -227,3 +241,86 @@ def test_visual_memory_gap_and_view_change():
         assert not restored["identity_verified"]
     finally:
         scene.close()
+
+
+def test_pos_stale_then_broken_and_recovered():
+    from hexashell.robot.query_proxy import PoS, Robot
+
+    q = Queries("pos")
+    snap = SimpleNamespace(step=0, seq=1, pictures_behind=0)
+    pos = PoS(Robot(lambda name, args, kw: q.ask(snap, *args, **kw)))
+
+    def see(i, on):
+        q.shadow.event(
+            {
+                "kind": "measure",
+                "id": i,
+                "seq": snap.seq,
+                "step": snap.step,
+                "center": [0, 0, 0.84 if i == 1 else 0.8],
+                "size": [0.04] * 3,
+                "views": ["head", "left_wrist"],
+                "found": True,
+                "yaw": 0,
+                "err_mm": 1,
+                "on": on,
+            }
+        )
+
+    see(1, "Thing#2")
+    see(2, "table")
+    assert pos.remember("stack", objects=[1, 2])["current"] == "satisfied"
+    assert (
+        pos.remember("pair", relation="near", objects=[1, 2], radius=0.1)["current"]
+        == "satisfied"
+    )
+    snap.step += 1
+    snap.seq += 1
+    see(2, "table")
+    assert all(
+        r["current"] == "unknown" and r["previous"] == "satisfied" for r in pos.check()
+    )
+    see(1, "table")
+    assert pos.check("stack")["current"] == "unsatisfied"
+    assert pos.check("stack")["previous"] == "satisfied"
+    snap.step += 1
+    snap.seq += 1
+    see(1, "Thing#2")
+    see(2, "table")
+    assert pos.check("stack")["current"] == "satisfied"
+    assert pos.check("stack")["previous"] == "unsatisfied"
+    with pytest.raises(ValueError):
+        pos.remember("stack", objects=[1, 1])
+    with pytest.raises(ValueError):
+        pos.history(-1)
+
+
+def test_pos_execution_error_preserved():
+    import numpy as np
+
+    from hexashell.kernel.host import CallFailed
+    from hexashell.robot.results import Grip
+
+    s = RoboDojoSession(None, {})
+    s.queries = Queries("pos")
+    s.rec = SimpleNamespace(event=lambda e: None)
+    pose = np.eye(4)
+    pose[2, 3] = 0.931
+
+    def dispatch(name, args, kwargs):
+        if name == "goto":
+            raise CallFailed("Blocked", "halt")
+        return Grip("right", 0, 0.002, False, goal=0)
+
+    s.host = SimpleNamespace(
+        dispatch=dispatch,
+        snap=SimpleNamespace(step=1),
+        driver=SimpleNamespace(grasp_pose=lambda arm: pose),
+    )
+    for dry in (True, False):
+        with pytest.raises(CallFailed):
+            s.dispatch("goto", ("right",), {"dry_run": dry})
+    s.dispatch("gripper", ("right", 0), {})
+    history = s.queries.pos.history()
+    assert [x["outcome"] for x in history] == ["blocked", "empty_grasp"]
+    assert history[-1]["height_mm"] == 931

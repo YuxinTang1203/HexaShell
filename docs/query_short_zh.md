@@ -1,6 +1,6 @@
 # 一次回复的积木恢复测试
 
-在 RoboDojo 策略进程设置 HEXASHELL_QUERIES，可分别选择 openvl、gaph、pos，或用英文逗号组合。当前 native-lite 的 RoboDojo 默认启用 openvl 和 gaph，原生对照需显式设置 HEXASHELL_QUERIES=""。已归档的短测按各组原始配置运行。短测使用原生提示主体和同一张图，不启用自动反馈、额外动作或动作拦截。启用的组只追加对应接口说明。单次 Python 执行可以直接用返回值计算或分支。
+在 RoboDojo 策略进程设置 HEXASHELL_QUERIES，可分别选择 openvl、gaph、pos，或用英文逗号组合。当前 native-lite 的 RoboDojo 默认启用 openvl、gaph 和 pos，原生对照需显式设置 HEXASHELL_QUERIES=""。已归档的短测按各组原始配置运行。短测使用原生提示主体和同一张图，不启用自动反馈、额外动作或动作拦截。启用的组只追加对应接口说明。单次 Python 执行可以直接用返回值计算或分支。
 
 ```python
 robot.query("openvl", red)

@@ -112,11 +112,7 @@ class AttemptTracker:
                     if len(parts) == 1 and action.get("name") not in ("both", "home")
                     else "",
                 )
-                if not event and part.get("goal") is not None and part["goal"] <= 0.05:
-                    if part.get("holding") is True:
-                        event = "held_unverified"
-                    elif part.get("holding") is False:
-                        event = "empty_grasp"
+                event = event or grip_outcome(part)
                 if not event:
                     continue
                 target = targets.get(arm)
@@ -128,3 +124,11 @@ class AttemptTracker:
                     "outcome": event,
                     "failures": count,
                 }
+
+
+def grip_outcome(part):
+    if part.get("goal") is not None and part["goal"] <= 0.05:
+        if part.get("holding") is True:
+            return "held_unverified"
+        if part.get("holding") is False:
+            return "empty_grasp"

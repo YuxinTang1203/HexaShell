@@ -243,9 +243,11 @@ class Episode:
                                    log=self.rec.event, ca_file=s.ca_file or None)
         else:
             raise ValueError(f"unknown api {s.api!r}: use openai or anthropic")
+        modules = getattr(getattr(session, "queries", None), "modules", ())
         self.kernel = Kernel(self.rec.workspace, session.dispatch, cpu_s=s.cell_cpu_s, idle_s=s.cell_idle_s,
                              total_s=s.cell_total_s, proxy=session.proxy, log=self.rec.event,
-                             openvl=bool(getattr(session, "queries", None) and "openvl" in session.queries.modules))
+                             observation_frame=getattr(session, "observation_frame", None),
+                             openvl="openvl" in modules, pos="pos" in modules)
         self.kernel.start()
         text, self.used = session.card(s)
         text += (f"\nYou have up to {s.max_turns} replies and {s.budget_s / 60:.0f} minutes for this episode; "

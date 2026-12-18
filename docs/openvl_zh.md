@@ -1,6 +1,6 @@
 # HexaShell 的 OpenVL 视觉记忆
 
-在 codex/native-lite 工作区，普通 RoboDojo 会话默认开启 openvl,gaph。原生测量自动更新记忆，Agent 可随时查看。旧反馈和影子实验保持隔离。单独测试可设 HEXASHELL_QUERIES=openvl，原生对照用 HEXASHELL_QUERIES=""。
+在 codex/native-lite 工作区，普通 RoboDojo 会话默认开启 openvl,gaph,pos。原生测量自动更新记忆，Agent 可随时查看。旧反馈和影子实验保持隔离。单独测试可设 HEXASHELL_QUERIES=openvl，原生对照用 HEXASHELL_QUERIES=""。
 
 ```python
 a = robot.measure("red block")  # 也可以写 openvl.find("red block")
@@ -14,7 +14,9 @@ find 等同一次原生测量。track 和 compare 只读缓存。比较沿用原
 
 current 表示观测新鲜度。status 为 consistent 只说明外观相容。conflict 表示明显冲突，uncertain 表示存在疑点，unverified 表示无法核实，unknown 表示当前缺少可比较的可靠观测。identity_verified 保持为 false。首次可用参考不会被冲突覆盖。没有跨编号找回或遮挡期间的连续身份保证，也不会拒绝动作。
 
-## 短测试
+默认调用 `openvl.track(a)` 时，只有当前测量处于 `initial` 或 `consistent` 状态才返回原编号，其他情况的 `instance_id` 为 `None`。若只需要当前候选，可用 `openvl.track(a, original=False)`。该选项仍要求观测有效，且不保证候选与原物体相同。
+
+## 早期版本短测
 
 在该工作区用研究虚拟环境运行以下命令。物理测试使用本机 paired-v1 环境。
 

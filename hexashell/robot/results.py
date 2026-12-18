@@ -251,6 +251,18 @@ class Thing:
             self.masks = Views(self.masks or {})
 
     @property
+    def last_seen_step(self) -> int | None:
+        """Step of this successful measurement. A failed search has no measured pose."""
+        return self.step if self.found else None
+
+    @property
+    def current(self) -> bool:
+        """Whether this exact measurement is from the current, synchronized observation."""
+        frame = getattr(self, "_frame", None)
+        return bool(self.found and frame and not frame[2] and
+                    (self.seq, self.step) == (frame[0], frame[1]))
+
+    @property
     def center(self) -> tuple[float, float, float]:
         if not self.found or self.center_xyz is None:
             name = f"Thing#{self.id} '{self.label}'" if self.id else f"'{self.label}'"
@@ -269,6 +281,10 @@ class Thing:
             lines += [f"  note: {n}" for n in self.notes]
             return "\n".join(lines)
         head = name
+        if getattr(self, "_frame", None):
+            tag = "current" if self.current else "historical"
+            when = f"step {self.step}" if self.step is not None else f"frame {self.seq}"
+            head += f" [{tag}, {when}]"
         if self.warning:
             head += f"  ⚠ {self.warning}"
         size = "×".join(f"{v:.3f}" for v in self.size) if self.size else "?"

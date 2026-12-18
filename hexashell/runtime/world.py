@@ -43,7 +43,7 @@ class Track:
             self.reason = "stale" if e.get("found") else "missing"
             return
         center = e.get("center")
-        if not e.get("seq") or e.get("step") is None:
+        if e.get("seq") is None or e.get("step") is None:
             self.reason = "unversioned"
             return
         frame = e["seq"], e["step"]
@@ -55,7 +55,13 @@ class Track:
         self.fields = attributes(e)
         sample = e.get("rgb_iqr", {})
         live = e.get("visual_sample")
-        if live and self.anchor and self.anchor.get("visual_sample") and live.seq != self.anchor["seq"]:
+        if "identity_review" in e:
+            self.review = e["identity_review"]
+            if self.review:
+                self.visual = {"consistent":"compatible","conflict":"changed"}.get(self.review["status"],"unknown")
+            if e["visual_reference"] is not None and (not self.anchor or self.anchor["seq"]!=e["visual_reference"]):
+                self.anchor = {"seq":e["visual_reference"],"step":e["step"],"rgb_iqr":{}}
+        elif live and self.anchor and self.anchor.get("visual_sample") and live.seq != self.anchor["seq"]:
             from .research.openvl import compare
             self.review = compare(self.anchor["visual_sample"], live)
             self.visual = {"consistent": "compatible", "conflict": "changed"}.get(self.review["status"], "unknown")
@@ -135,7 +141,7 @@ def sample(row, handle, *, partial=False):
     key = str(handle)
     m = row["last_seen"].get(key)
     state = row["world"].get(key)
-    if not m or not state or not state["attributes"] or not m.get("seq") or m["step"] != row["step"]:
+    if not m or not state or not state["attributes"] or m.get("seq") is None or m["step"] != row["step"]:
         return None
     if state["position"] not in ("observed", "weak"):
         return None

@@ -332,6 +332,7 @@ class _Target:
     clicks: list[np.ndarray] = field(default_factory=list)  # world points to click at in other cameras
     notes: list[str] = field(default_factory=list)
     click: tuple[float, float] | None = None  # the pixel the outline was clicked at, if it was
+    nearest_text: bool = False
     place: np.ndarray | None = None  # a remembered object's solid where it was, when measuring it again
 
 
@@ -582,6 +583,8 @@ class Scene:
         return known, view
 
     # -- measuring ---------------------------------------------------------------------------------
+    identity_review = None
+
     def measure(self, target, *, cams="auto") -> Thing:
         allowed = self._cams(cams)
         t0 = time.monotonic()
@@ -796,7 +799,7 @@ class Scene:
         else:
             views = self.views()
             matcher = Matcher(self.segment, first, colour, text=target.text, floor=self.rig.table_z,
-                              text_min_score=CANDIDATE_MIN_SCORE)
+                              text_min_score=CANDIDATE_MIN_SCORE, check_hue=self.identity_review is not None)
             for cam in allowed:
                 other = views.get(cam)
                 if cam in used or other is None:
@@ -906,9 +909,6 @@ class Scene:
                          grip_yaw=None if shape.round else round(float(self.grip_yaw(shape)), 1), on=on, on_z=on_z,
                          views=list(shape.views), err_mm=_round_err(shape.err_mm), warning=warning, masks=masks,
                          seq=snap.seq, round=shape.round, notes=notes, step=snap.step)
-        if thing_id == 0:
-            thing_id = self.next_thing
-            self.next_thing += 1
         label = target.label
         if rec is not None and target.text is None and rec.text is not None:
             label = rec.thing.label  # keep the words over a pixel label
@@ -916,6 +916,21 @@ class Scene:
                       grip_yaw=None if shape.round else round(float(self.grip_yaw(shape)), 1), on=on, on_z=on_z,
                       views=list(shape.views), err_mm=_round_err(shape.err_mm), warning=warning, masks=masks,
                       seq=snap.seq, round=shape.round, notes=notes, step=snap.step)
+        if self.identity_review is not None:
+            resolved = self.identity_review(thing, refresh=prior is not None, nearest_text=target.nearest_text)
+            if resolved is None:
+                # Expose conflicting geometry without overwriting the original solid or hand link.
+                thing.notes.append("Candidate only. Original identity uncertain.")
+                return thing
+            if not thing_id and resolved in self.records:
+                rec = self.records[resolved]
+                thing.id = thing_id = resolved
+                if target.text is None and rec.text is not None:
+                    thing.label = rec.thing.label
+                thing.on, thing.on_z, held_by = self._support(shape, thing_id)
+        if not thing_id:
+            thing.id = thing_id = self.next_thing
+            self.next_thing += 1
         bottom = float(shape.bottom)
         if not shape.single:
             height = float(shape.top - shape.bottom)
@@ -1269,6 +1284,7 @@ class Scene:
                 if hidden is not None:
                     start.why_missing += f" - {hidden}: move the arm aside and measure again"
                 return start
+            start.nearest_text = True
             start.notes.insert(0, f"not found {there}: measured the '{rec.text}' nearest to there")
             return self._measure(start, allowed, prior=rec)[0]
         why = f"nothing is {there} (it moved?)"

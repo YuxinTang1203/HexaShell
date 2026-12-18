@@ -22,7 +22,15 @@ class Progress:
 
     def __init__(self):
         self.history = {}
+        self.prior = None
         self.previous = None
+
+    def observe_condition(self, row, goal, state, geometric):
+        """Single-condition queries keep the previous distinct step across repeated checks."""
+        previous = self.history.get(_key(goal))
+        if previous and previous["step"] < row["step"]:
+            self.prior = previous
+        self.update(row, [goal], [state], [], geometric=geometric)
 
     def seen_before(self, goal, step):
         previous = self.history.get(_key(goal))
