@@ -95,9 +95,9 @@ class TaskMemory:
                 "current": LABEL[r["estimate"]],
                 "step": r["step"],
             }
-            item["observations"]=r["observations"]
+            item["observations"] = r["observations"]
             if r["evidence"]:
-                item["evidence"]=r["evidence"]
+                item["evidence"] = r["evidence"]
             if r["native_on"] is not None:
                 item["native_on"] = r["native_on"]
             if r["estimate"] == "?":

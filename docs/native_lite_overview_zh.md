@@ -50,7 +50,7 @@ unset HEXASHELL_QUERIES HEXASHELL_FEEDBACK HEXASHELL_SHADOW HEXASHELL_FEEDBACK_P
 OPENAI_API_KEY=test-only python -m pytest -q tests/test_queries.py tests/test_physical.py tests/test_progress.py
 ```
 
-2026 年 12 月 18 日的本地回归测试覆盖 17 个测试文件，134 项全部通过，包括单相机复测、观测过期和动作异常后的状态检查。此次未运行在线模型对照实验。
+2026 年 12 月 18 日的本地回归测试覆盖 17 个测试文件，135 项全部通过，包括身份存疑时的目标判断、单相机复测、观测过期和动作异常后的状态检查。此次未运行在线模型对照实验。
 
 [模块对照实验](../bench/module_trials.py)在抬升、定点放置和堆叠三个任务上比较关闭查询、单独开启各模块和全部开启这五种配置。用 `bash bench/module_trials.sh dry /path/to/dry` 检查环境。`live` 会请求在线模型，需另选空目录，避免复用 dry 的结果。`verify` 使用已保存的结果回放。
 

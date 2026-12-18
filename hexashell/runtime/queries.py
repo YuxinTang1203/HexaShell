@@ -61,6 +61,7 @@ class Queries:
 
     def measure_native(self, host, args, kwargs, log):
         from .research.openvl import IdentityReview
+
         scene = host.scene
         if scene is None:
             return host.dispatch("measure", args, kwargs)
@@ -68,13 +69,15 @@ class Queries:
             self.identity = IdentityReview(host)
         review = self.identity
         review.report = None
+
         def associate(thing, **options):
             try:
                 return review.resolve(thing, **options)
             except Exception as exc:
-                log({"kind":"query_capture_error","error":str(exc)})
-                review.report = {"status":"unverified","reason":"missing_evidence"}
+                log({"kind": "query_capture_error", "error": str(exc)})
+                review.report = {"status": "unverified", "reason": "missing_evidence"}
                 return thing.id
+
         previous = scene.identity_review
         scene.identity_review = associate
         try:
@@ -130,16 +133,36 @@ class Queries:
             elif operation != "check" or ids:
                 raise ValueError(HELP[module])
             row = self._row(snap)
+
             def inspect(goal):
-                result = self._evaluate(row,goal)
+                result = self._evaluate(row, goal)
                 # Compute details only on request. Never run geometry during a motion.
-                evidence = components(row,goal)
-                result["evidence"] = {key:evidence[key] for key in ("xy_mm","dz_mm","box_gap_mm","weak","frame_mismatch","distance_mm","limit_mm") if key in evidence}
+                evidence = components(row, goal)
+                result["evidence"] = {
+                    key: evidence[key]
+                    for key in (
+                        "xy_mm",
+                        "dz_mm",
+                        "box_gap_mm",
+                        "weak",
+                        "frame_mismatch",
+                        "distance_mm",
+                        "limit_mm",
+                    )
+                    if key in evidence
+                }
                 result["observations"] = {
-                    k: {"current":src.get("current",False), "last_seen_step":row["last_seen"].get(k,{}).get("step"),
-                        "identity":src.get("openvl",{}).get("status"),"reason":src.get("openvl",{}).get("reason")}
-                    for k in map(str,goal[1:3]) for src in [row["world"].get(k,{})]}
+                    k: {
+                        "current": src.get("current", False),
+                        "last_seen_step": row["last_seen"].get(k, {}).get("step"),
+                        "identity": src.get("openvl", {}).get("status"),
+                        "reason": src.get("openvl", {}).get("reason"),
+                    }
+                    for k in map(str, goal[1:3])
+                    for src in [row["world"].get(k, {})]
+                }
                 return result
+
             return self.pos.check(inspect, **options)
         if module == "gaph":
             if not isinstance(op, str) or op not in ("grasp", "place", "clearance"):
@@ -155,9 +178,9 @@ class Queries:
                 or options.keys() - allowed
             ):
                 raise ValueError(HELP[module])
-        elif module=="openvl":
-            original=options.pop("original", True)
-            if options or len(ids)!=1 or type(original) is not bool:
+        elif module == "openvl":
+            original = options.pop("original", True)
+            if options or len(ids) != 1 or type(original) is not bool:
                 raise ValueError(HELP[module])
         elif options or len(ids) != 2:
             raise ValueError(HELP[module])
@@ -174,14 +197,24 @@ class Queries:
             current = fresh(keys[0])
             pos = state.get("position", "missing")
             status = "unknown"
-            if current and (pos=="observed" or self.identity is not None) and comparison and (comparison.get("baseline_seq") != snap.seq or comparison["status"]!="consistent"):
+            if (
+                current
+                and (pos == "observed" or self.identity is not None)
+                and comparison
+                and (
+                    comparison.get("baseline_seq") != snap.seq
+                    or comparison["status"] != "consistent"
+                )
+            ):
                 status = comparison["status"]
-            elif current and state.get("reference_seq")==snap.seq:
-                status="initial"
-            associated = current and (not original or status in ("initial","consistent"))
+            elif current and state.get("reference_seq") == snap.seq:
+                status = "initial"
+            associated = current and (
+                not original or status in ("initial", "consistent")
+            )
             return {
                 "instance_id": ids[0] if associated else None,
-                "original":original,
+                "original": original,
                 "status": status,
                 "last_seen_seq": s.sightings.get(keys[0], {}).get("seq"),
                 "current": current,
@@ -298,8 +331,12 @@ class Queries:
         ):
             reason = "identity disputed"
         state = estimate(row, goal) if not reason else "?"
-        if not reason and state=="?" and any(src.get("position")=="weak" for src in sources):
-            reason="weak measurement"
+        if (
+            not reason
+            and state == "?"
+            and any(src.get("position") == "weak" for src in sources)
+        ):
+            reason = "weak measurement"
         progress = self.history.setdefault(goal, Progress())
         geometric = (
             [0]

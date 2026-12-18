@@ -324,3 +324,46 @@ def test_pos_execution_error_preserved():
     history = s.queries.pos.history()
     assert [x["outcome"] for x in history] == ["blocked", "empty_grasp"]
     assert history[-1]["height_mm"] == 931
+
+
+def test_registered_goal_uses_current_identity_evidence():
+    from hexashell.robot.query_proxy import PoS, OpenVL, Robot
+
+    q = Queries("openvl,pos")
+    snap = SimpleNamespace(seq=0, step=0, pictures_behind=0)
+    robot = Robot(lambda name, args, kw: q.ask(snap, *args, **kw))
+    pos = PoS(robot)
+
+    def observe(i, report=None):
+        q.shadow.event(
+            {
+                "kind": "measure",
+                "id": i,
+                "seq": snap.seq,
+                "step": snap.step,
+                "center": [0, 0, 0.84 if i == 1 else 0.80],
+                "size": [0.04] * 3,
+                "views": ["head", "right_wrist"],
+                "err_mm": 1,
+                "on": "Thing#2" if i == 1 else "table",
+                "found": True,
+                "visual_reference": 0,
+                "identity_review": report,
+            }
+        )
+
+    observe(1)
+    observe(2)
+    assert pos.remember("stack", objects=[1, 2])["current"] == "satisfied"
+    snap.step = snap.seq = 1
+    assert not pos.check("stack")["observations"]["1"]["current"]
+    observe(
+        1, {"status": "unverified", "reason": "peer_observation_gap", "baseline_seq": 0}
+    )
+    observe(2, {"status": "consistent", "reason": "witnessed_site", "baseline_seq": 0})
+    assert OpenVL(robot).track(1)["instance_id"] is None
+    assert OpenVL(robot).track(1, original=False)["instance_id"] == 1
+    result = pos.check("stack")
+    assert result["previous"] == "satisfied" and result["current"] == "unknown"
+    assert result["observations"]["1"]["reason"] == "peer_observation_gap"
+    assert result["evidence"]["xy_mm"] == 0

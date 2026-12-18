@@ -799,7 +799,7 @@ class Scene:
         else:
             views = self.views()
             matcher = Matcher(self.segment, first, colour, text=target.text, floor=self.rig.table_z,
-                              text_min_score=CANDIDATE_MIN_SCORE, check_hue=self.identity_review is not None)
+                              text_min_score=CANDIDATE_MIN_SCORE, check_hue=self.identity_review is not None and (prior is not None or target.text is None))
             for cam in allowed:
                 other = views.get(cam)
                 if cam in used or other is None:
