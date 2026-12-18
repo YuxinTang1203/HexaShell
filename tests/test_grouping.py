@@ -3,8 +3,8 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from hexashell.runtime.grouping import GroupObserver, grouping
-from hexashell.runtime.shadow import replay
+from hexashell.runtime.grouping import batch, grouping
+from hexashell.runtime.shadow import Shadow, replay
 
 
 def measure(key, x, z=0.8):
@@ -12,28 +12,28 @@ def measure(key, x, z=0.8):
 
 
 def test_motion_and_cell_boundaries():
-    obs = GroupObserver(2)
+    obs = Shadow()
     for kind in ("goto", "gripper", "home", "both", "wait", "carry"):
         obs.event(measure(1, 0))
         obs.event(dict(kind=kind))
         obs.event(measure(2, 1))
-        assert obs.snapshot()["observed"] == 1
+        assert grouping(batch(obs.snapshot(1, 1, 0)), 2)["observed"] == 1
     obs.event(measure(1, 0))
-    assert obs.snapshot()["observed"] == 1
+    assert grouping(batch(obs.snapshot(1, 1, 0)), 2)["observed"] == 1
     obs.event(measure(1, 0))
     obs.event(dict(kind="goto", dry_run=True))
     obs.event(measure(2, 1))
-    assert obs.snapshot()["status"] == "separated"
+    assert grouping(batch(obs.snapshot(1, 1, 0)), 2)["status"] == "separated"
 
 
 def test_ambiguous_evidence():
     for x, reason in [(0, "duplicate_geometry"), (0.074, "borderline"), (float("nan"), "invalid_geometry")]:
         assert grouping({"1": measure(1, 0), "2": measure(2, x)}, 2)["reason"] == reason
-    obs = GroupObserver(2)
+    obs = Shadow()
     obs.event(measure(1, 0))
     obs.event(measure(2, 1))
     obs.event(dict(kind="measure", id=2, found=False))
-    assert obs.snapshot()["status"] == "unknown"
+    assert grouping(batch(obs.snapshot(1, 1, 0)), 2)["status"] == "unknown"
 
 
 def test_extra_targets_and_separate_pairs():

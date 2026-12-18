@@ -162,16 +162,18 @@ class Episode:
         self.info = session.info
         self.s = settings
         self.rec = Records(result_dir, session.info, name=session.record_name())
+        self.observer = None
         flags = os.environ.get("HEXASHELL_FEEDBACK", "").strip()
         if (flags or os.environ.get("HEXASHELL_SHADOW") == "1") and session.bench == "robodojo":
-            from .shadow import Shadow
-            self.rec.shadow = Shadow()
+            from .evidence import Observer
+            feedback = None
             if flags:
                 from .feedback import Feedback
                 size = os.environ.get("HEXASHELL_GROUP_SIZE")
-                self.rec.feedback = Feedback([f.strip() for f in flags.split(",")],
-                                             group_size=int(size) if size else None,
-                                             preview=os.environ.get("HEXASHELL_FEEDBACK_PREVIEW") == "1")
+                feedback = Feedback([f.strip() for f in flags.split(",")],
+                                    group_size=int(size) if size else None,
+                                    preview=os.environ.get("HEXASHELL_FEEDBACK_PREVIEW") == "1")
+            self.observer = session.observer = Observer(self.rec, feedback)
         self.t0 = time.monotonic()
         # the budget is the agent's own time, from when the episode is open (a simulator may take minutes
         # to start): what gateway failures cost is given back, up to one more budget, so this is the
@@ -506,10 +508,10 @@ class Episode:
                                      "restarted": result.restarted, "seconds": round(result.elapsed, 2),
                                      "calls": result.calls, "step_before": before, "step_after": after,
                                      "turn": self.turns})
-        if self.rec.shadow is not None:
+        if self.observer is not None and self.observer.active:
             seconds = min(self.s.budget_s - self._agent_seconds(), self.deadline - time.monotonic())
             limit = session.step_limit
-            advice = self.rec.shadow_cell(
+            advice = self.observer.finish(
                 number, self.turns, after, round(max(0, seconds), 2),
                 calls=[c["name"] for c in result.calls], visible=text, budget_s=self.s.budget_s,
                 turns_left=self.s.max_turns - self.turns,
@@ -587,8 +589,8 @@ class Episode:
     def _settings_record(self) -> dict[str, Any]:
         s = {f.name: getattr(self.s, f.name) for f in fields(self.s)}
         s.pop("api_key_file", None)
-        if self.rec.feedback:
-            s["feedback"] = self.rec.feedback.settings()
+        if self.observer and self.observer.feedback:
+            s["feedback"] = self.observer.feedback.settings()
         if self.gateway is not None:
             s["sent"] = self.gateway.settings()  # what every request carried
         return s

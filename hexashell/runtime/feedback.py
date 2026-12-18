@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .grouping import GroupObserver
+from .grouping import batch, grouping
 
 
 class Feedback:
@@ -12,23 +12,17 @@ class Feedback:
             raise ValueError("HEXASHELL_FEEDBACK accepts grip,group,budget")
         if "group" in self.flags and (type(group_size) is not int or not 2 <= group_size <= 32):
             raise ValueError("group feedback requires HEXASHELL_GROUP_SIZE in 2..32")
-        self.group = GroupObserver(group_size) if "group" in self.flags else None
+        self.group_size = group_size if "group" in self.flags else None
         self.preview = preview
-        self.released = False
         self.reported = set()
         self.shifted = set()
         self.last_step = None
         self.checks = set()
         self.last_note = None
-        self.measured = {}
 
     def settings(self):
         return dict(flags=sorted(self.flags), preview=self.preview,
-                    group_size=self.group.expected if self.group else None)
-
-    def event(self, event):
-        if self.group:
-            self.group.event(event)
+                    group_size=self.group_size)
 
     def _grip(self, changes, visible):
         notes = {}
@@ -48,9 +42,7 @@ class Feedback:
                     hand = f"{arm} hand" if arm else "gripper"
                     notes[arm] = ("drop", f"The {hand} may have lost its grip. Placement is unverified. "
                                   "Check the object location before deciding whether to regrasp.")
-                self.released = True
             elif kind == "release":
-                self.released = True
                 self.shifted.discard(arm)
                 if arm in notes and notes[arm][0] == "shift":
                     del notes[arm]
@@ -58,7 +50,6 @@ class Feedback:
                 self.shifted.discard(arm)
                 notes.pop(arm, None)
                 if kind == "association" or change.get("holding") is True:
-                    self.released = False
                     self.reported.discard("group")
         return " ".join(text for _, text in notes.values())
 
@@ -66,20 +57,9 @@ class Feedback:
         """Update once per cell. Emit at most one type of note per reply."""
         step, turn = row["step"], row["turn"]
         grip = self._grip(row["changes"], visible)
-        if self.group:
-            row["grouping"] = self.group.snapshot()
-        # Count distinct checks, excluding cells that moved or acquired a measurement.
-        moved = step is None or step != self.last_step or bool(row["changes"])
-        if moved:
-            self.measured.clear()
-        new_evidence = False
-        for key, item in row["last_seen"].items():
-            if item["seen_cell"] == row["cell"]:
-                evidence = {k: v for k, v in item.items() if k != "seen_cell"}
-                if self.measured.get(key) != evidence:
-                    new_evidence = True
-                    self.measured[key] = evidence
-        if moved or new_evidence:
+        if self.group_size:
+            row["grouping"] = grouping(batch(row), self.group_size)
+        if step is None or step != self.last_step or row["changes"] or row["new_evidence"]:
             self.checks.clear()
         elif set(calls) & {"look", "find", "goto", "measure"}:
             self.checks.add(turn)
@@ -90,11 +70,11 @@ class Feedback:
         kind, text = None, None
         if grip and "grip" in self.flags:
             kind, text = "grip", grip
-        elif self.released and not row["candidates"]:
+        elif row["released"] and not row["candidates"] and not any(h["holding"] for h in row["hands"].values()):
             evidence = row.get("grouping", {})
             if evidence.get("isolated") and "group" not in self.reported:
                 key = evidence["isolated"][0]
-                n = self.group.expected
+                n = self.group_size
                 kind = "group"
                 text = (f"Of {n} measurements, {n-1} are close in XY and Thing#{key} appears separate. "
                         "Identity and support remain unverified. Compare with the current view.")

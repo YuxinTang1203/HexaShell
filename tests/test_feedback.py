@@ -16,7 +16,6 @@ class Trial:
 
     def cell(self, n, *events, step=1, visible="", seconds=10, ended=False, call="look", turn=None):
         for e in events:
-            self.feedback.event(e)
             self.shadow.event(e)
         self.row = self.shadow.snapshot(n, turn or n, step, remaining_s=seconds)
         return self.feedback.evaluate(self.row, calls=[call], visible=visible, budget_s=100,
@@ -93,16 +92,16 @@ def test_disabled_and_preview():
 
 
 def test_end_to_end(monkeypatch):
-    from hexashell.runtime.records import Records
+    from hexashell.xpl.session import RoboDojoSession
 
-    original = Records.event
+    original = RoboDojoSession._event
 
     def inject(rec, event):
         original(rec, event)
         if event["kind"] == "goto":
             original(rec, SHIFT)
 
-    monkeypatch.setattr(Records, "event", inject)
+    monkeypatch.setattr(RoboDojoSession, "_event", inject)
     script = [[fakes.python_call("robot.goto('right', (.15, -.15, .95), pitch=90)")], [fakes.finish_call()]]
     off, _, first = _run_scripted(script, env={"HEXASHELL_FEEDBACK": ""})
     preview, _, second = _run_scripted(script, env={"HEXASHELL_FEEDBACK": "grip", "HEXASHELL_FEEDBACK_PREVIEW": "1"})
@@ -110,5 +109,8 @@ def test_end_to_end(monkeypatch):
     assert first == second and len(third) == len(first) == 2
     assert "25 to 11" in json.dumps(third[-1]) and "25 to 11" not in json.dumps(first)
     assert len({(p / "states.jsonl").read_bytes() for p in (off, preview, on)}) == 1
+    from hexashell.runtime.shadow import replay
+    for folder in (preview, on):
+        assert list(replay(folder)) == [json.loads((folder / "shadow.jsonl").read_text())]
     assert json.loads((preview / "shadow.jsonl").read_text())["feedback"]["preview"]
     assert json.loads((on / "result.json").read_text())["settings"]["feedback"]["flags"] == ["grip"]

@@ -75,7 +75,6 @@ def trial(idx, enabled, tmp, live, *, saved=None):
     def observe(n, result):
         for e in events:
             shadow.event(e)
-            policy.event(e)
         events.clear()
         row = shadow.snapshot(n, n, t.step)
         return (

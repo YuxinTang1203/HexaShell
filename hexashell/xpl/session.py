@@ -28,6 +28,7 @@ class RoboDojoSession(Session):
         self.host: RobotHost | None = None
         self.first: Snapshot | None = None
         self.rec = None
+        self.observer = None
 
     # -- lifetime ------------------------------------------------------------------------------
     def open(self, settings, rec, attach: Attach) -> None:
@@ -40,12 +41,17 @@ class RoboDojoSession(Session):
         scene = self._scene(settings)
         if settings.two_hands:
             self.proxy = "hexashell.robot.both_proxy"  # the kernel starts after open()
-        self.host = RobotHost(self.bridge, first, scene=scene, log=rec.event, attach=attach,
+        self.host = RobotHost(self.bridge, first, scene=scene, log=self._event if self.observer else rec.event, attach=attach,
                               on_step=self._log_state, speed=speed_named(settings.motion),
                               two_hands=settings.two_hands)
-        self.host.driver.log_shift = getattr(rec, "shadow", None) is not None
+        self.host.driver.log_shift = self.observer is not None
         self.first = first
         self.perception = scene is not None
+
+    def _event(self, record):
+        self.rec.event(record)
+        if self.observer is not None:
+            self.observer.event(record)
 
     def _scene(self, settings):
         if not settings.sam3_url:
@@ -55,7 +61,7 @@ class RoboDojoSession(Session):
         except ImportError:
             return None
         try:
-            return Scene(settings.sam3_url, log=self.rec.event)
+            return Scene(settings.sam3_url, log=self._event if self.observer else self.rec.event)
         except Exception as exc:  # noqa: BLE001 - run without perception, and say so
             self.errors.append(f"perception unavailable: {exc}")
             self.rec.event({"kind": "perception_unavailable", "error": str(exc)})
@@ -78,6 +84,8 @@ class RoboDojoSession(Session):
         return self.bridge.verdict
 
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+        if self.observer is not None and self.observer.active:
+            return self.observer.dispatch(self.host, name, args, kwargs)
         return self.host.dispatch(name, args, kwargs)
 
     def card(self, settings) -> tuple[str, dict]:

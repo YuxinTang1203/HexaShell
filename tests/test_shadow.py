@@ -6,6 +6,7 @@ import fakes
 from test_runtime import _run_scripted
 
 from hexashell.runtime.records import Records
+from hexashell.runtime.evidence import Observer
 from hexashell.runtime.shadow import Shadow, replay
 
 
@@ -25,7 +26,6 @@ def test_native_parity():
     assert len(actual) == 2 and actual[-1]["step"] > 0
     for row in actual:
         assert row["remaining_s"] > 0
-        row["remaining_s"] = None
     assert actual == list(replay(on))
 
 
@@ -53,10 +53,10 @@ def test_transfer_and_disagreement():
 def test_side_file_failure_isolated(tmp_path):
     rec = Records(tmp_path, {})
     try:
-        rec.shadow = Shadow()
+        observer = Observer(rec)
         (rec.dir / "shadow.jsonl").mkdir()
-        rec.shadow_cell(1, 1, 0, 40)
-        assert rec.shadow is None
+        observer.finish(1, 1, 0, 40)
+        assert not observer.active
         rec.event(dict(kind="end"))
         assert json.loads((rec.dir / "events.jsonl").read_text())["kind"] == "end"
     finally:

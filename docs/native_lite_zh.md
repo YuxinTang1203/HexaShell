@@ -158,3 +158,19 @@ bash bench/lite_cpu.sh dry
 bash bench/lite_cpu.sh verify
 python -m pytest -q tests/test_placement.py
 ```
+
+## 第五阶段　统一证据记录
+
+实现[架构审查](architecture_review_zh.md)中的第一步。沿用原有开关。只记录时设置 `HEXASHELL_SHADOW=1` 并清空 `HEXASHELL_FEEDBACK`。不设置时仍走原生调度。没有新增机器人接口、任务提示、复测或动作权限。
+
+- [会话](../hexashell/xpl/session.py)在每次原生调用前后读取快照。[Observer](../hexashell/runtime/evidence.py)记录调用顺序、前后观测序列与物理步、预演标记、返回的移动或夹爪结果、异常类别及相关事件。双手状态在 RobotHost 完成关联更新后读取。只有驱动和场景一致且没有跨手歧义时才给出持物候选。
+- [Records](../hexashell/runtime/records.py)只写文件。每个已结束的 Python 单元在 evidence.jsonl 中占一行，内含有序的 calls 列表和决策时的预算。代码单元结束前进程意外退出时，这一单元可能没有完整记录。该文件不保存图像、完整模型文本或物理裁判真值。
+- [Shadow.reduce](../hexashell/runtime/shadow.py)是在线和离线共用的状态更新入口。生成的 shadow.jsonl 每行对应一次单元快照。last_seen 保留历史，current 列出当前尚可使用的编号，measured 是本单元测得且仍可用的子集。运动、观测序列变化和滞后画面会保守地使观测失效。预演不会清除有效测量。测量失败保留历史并撤销对应的有效编号。没有相机帧名时 frame_ids 保持空字典。
+- 分组分析读取 measured。反馈复用 new_evidence 和按手记录的夹持与释放信息。删除重复的测量缓存和全局释放标记。文字提醒仍在单元结束后产生，不会中断程序。观察器故障时停用增强，保留原生调用的返回值或异常。
+- `python -m hexashell.runtime.shadow "$EPISODE_DIR"` 可从证据文件重新计算结果。缺少该文件的旧记录仍按事件时间近似回放，不能补出过去没有记录的观测字段和逐单元预算。当前实现只判断观测时效，无法证明同一编号始终指向原来的物体。
+
+### 复核
+
+历史六局共 244 个单元。与重构前的存档相比，步数、候选、事件变化、距上次明确夹持的轮次、分组结果均一致。12 条 CPU 恢复实验程序的离线重放通过了轨迹和提示校验。该重放沿用精简台架，完整 Session 和 Episode 的一致性另用原生脚本测试。
+
+同一个模拟任务交替开关记录各六次，脚本依次执行移动、闭爪与等待、不可达目标的预演。模型输入、每次调用的名称与参数、逐步状态一致。整局耗时中位数关闭 1.907 秒、只记录 1.902 秒。样本短，耗时差异不足以推断提速或长局开销。此次没有调用真实模型。

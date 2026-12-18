@@ -11,6 +11,14 @@ from hexashell.runtime.shadow import Shadow
 def replay_notes(folder, flags, group_size):
     feedback = Feedback(flags, group_size=group_size, preview=True)
     shadow = Shadow()
+    packets = folder / "evidence.jsonl"
+    if packets.exists():
+        with packets.open() as source:
+            for line in source:
+                row, _ = shadow.reduce(json.loads(line), feedback)
+                if "feedback" in row:
+                    yield dict(cell=row["cell"], remaining_s=row["remaining_s"], **row["feedback"])
+        return
     elapsed = 0
     settings = None
     with (folder / "events.jsonl").open() as events, (folder / "cells.jsonl").open() as cells:
@@ -19,7 +27,6 @@ def replay_notes(folder, flags, group_size):
         for cell in map(json.loads, cells):
             while event and event["t"] <= cell["t"]:
                 shadow.event(event)
-                feedback.event(event)
                 if event["kind"] == "start":
                     settings = event["settings"]
                 elif event["kind"] == "request" and event.get("status") == 200:

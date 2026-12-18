@@ -10,6 +10,7 @@
 * ``cells.jsonl``      one line per cell: code, output, error, time, robot calls, steps
 * ``cells/NNN.py``     the code of each cell, for reading
 * ``events.jsonl``     requests to the model, motions, pictures dropped, nudges ...
+* ``evidence.jsonl`` and ``shadow.jsonl`` (optional) ordered call packets and derived snapshots
 * ``states.jsonl``     the arms after every action (joints, link6 pose, gripper)
 * ``pictures/``        every picture the model was shown (JPEG)
 * ``frames/``          the three cameras after each cell that moved the robot (JPEG)
@@ -77,8 +78,6 @@ class Records:
         self._lock = threading.Lock()
         self._files: dict[str, Any] = {}
         self.t0 = time.time()
-        self.shadow = None
-        self.feedback = None
 
     def _append(self, name: str, record: dict[str, Any]) -> None:
         line = json.dumps(_plain(record), ensure_ascii=False)
@@ -91,27 +90,12 @@ class Records:
 
     def event(self, record: dict[str, Any]) -> None:
         self._append("events.jsonl", {"t": round(time.time() - self.t0, 3), **record})
-        if self.shadow is not None:
-            try:
-                self.shadow.event(record)
-                if self.feedback:
-                    self.feedback.event(record)
-            except Exception:
-                self._disable_shadow()
 
-    def _disable_shadow(self):
-        import logging
-        self.shadow = None
-        logging.getLogger(__name__).exception("Disabled passive episode recording")
+    def evidence(self, packet):
+        self._append("evidence.jsonl", packet)
 
-    def shadow_cell(self, number, turn, step, remaining_s, **context):
-        try:
-            row = self.shadow.snapshot(number, turn, step, remaining_s=remaining_s)
-            note = self.feedback.evaluate(row, **context) if self.feedback else None
-            self._append("shadow.jsonl", row)
-            return note
-        except Exception:
-            self._disable_shadow()
+    def shadow_cell(self, row):
+        self._append("shadow.jsonl", row)
 
     def state(self, record: dict[str, Any]) -> None:
         self._append("states.jsonl", record)

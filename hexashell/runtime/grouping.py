@@ -60,26 +60,6 @@ def grouping(sightings, expected):
     return dict(result, status="separated", isolated=isolated)
 
 
-class GroupObserver:
-    """Evaluate only the latest uninterrupted batch in each cell."""
-
-    def __init__(self, expected):
-        self.expected = expected
-        self.batch = {}
-
-    def event(self, e):
-        if e.get("dry_run"):
-            return
-        if e["kind"] in ("goto", "both", "gripper", "home", "wait", "carry") or e.get("dropped"):
-            self.batch.clear()
-        elif e["kind"] == "measure" and e.get("id"):
-            key = str(e["id"])
-            if e.get("found"):
-                self.batch[key] = e
-            else:
-                self.batch.pop(key, None)
-
-    def snapshot(self):
-        row = grouping(self.batch, self.expected)
-        self.batch.clear()
-        return row
+def batch(row):
+    """Existing grouping experiments use only measurements from this cell."""
+    return {key: row["last_seen"][key] for key in row["measured"]}
