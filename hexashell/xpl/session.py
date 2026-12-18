@@ -43,6 +43,7 @@ class RoboDojoSession(Session):
         self.host = RobotHost(self.bridge, first, scene=scene, log=rec.event, attach=attach,
                               on_step=self._log_state, speed=speed_named(settings.motion),
                               two_hands=settings.two_hands)
+        self.host.driver.log_shift = getattr(rec, "shadow", None) is not None
         self.first = first
         self.perception = scene is not None
 

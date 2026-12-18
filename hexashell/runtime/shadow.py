@@ -25,7 +25,9 @@ class Shadow:
             self.new_sightings[e["id"]] = {k: e.get(k) for k in ("center", "size", "views", "warning")}
             return
         arm = e.get("arm")
-        if e.get("dropped"):
+        if kind == "grip_shift":
+            self.changes.append(dict(event="shift", arm=arm, width_mm=e["width_mm"]))
+        elif e.get("dropped"):
             for side in ([arm] if arm else e.get("arms", [])):
                 self.candidates.pop(side, None)
             self.changes.append(dict(event="drop", arm=arm, stopped=e.get("stopped")))

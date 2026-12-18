@@ -78,6 +78,7 @@ class Records:
         self._files: dict[str, Any] = {}
         self.t0 = time.time()
         self.shadow = None
+        self.feedback = None
 
     def _append(self, name: str, record: dict[str, Any]) -> None:
         line = json.dumps(_plain(record), ensure_ascii=False)
@@ -93,6 +94,8 @@ class Records:
         if self.shadow is not None:
             try:
                 self.shadow.event(record)
+                if self.feedback:
+                    self.feedback.event(record)
             except Exception:
                 self._disable_shadow()
 
@@ -101,10 +104,12 @@ class Records:
         self.shadow = None
         logging.getLogger(__name__).exception("Disabled passive episode recording")
 
-    def shadow_cell(self, number, turn, step, remaining_s):
+    def shadow_cell(self, number, turn, step, remaining_s, **context):
         try:
             row = self.shadow.snapshot(number, turn, step, remaining_s=remaining_s)
+            note = self.feedback.evaluate(row, **context) if self.feedback else None
             self._append("shadow.jsonl", row)
+            return note
         except Exception:
             self._disable_shadow()
 

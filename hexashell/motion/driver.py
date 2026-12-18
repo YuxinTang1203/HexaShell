@@ -570,6 +570,7 @@ class Driver:
         self.offered = False
         self.actions = 0
         self.log = log or (lambda event: None)
+        self.log_shift = False
         self.pair: Pair | None = None  # while two arms move at once (see both)
 
     def new_turn(self) -> None:
@@ -904,6 +905,7 @@ class Driver:
                 notes.append("the open fingertips rest on something: a close here pinches an edge and slips - grasp "
                              "lower, by a narrower part, or from the side" + (
                                  "" if raised else " (the next close here is refused once; closing again closes)"))
+        previous_width = self.held_width[arm]
         shifted = "" if dropped else self._shifted(arm)
         if shifted:
             notes.append(shifted)
@@ -927,6 +929,9 @@ class Driver:
                     err_mm=1000 * err_m, err_deg=err_deg, steps=self.actions - start_actions,
                     path=plan.kind, blocked=blocked, dropped=bool(dropped), lag_mm=1000 * lag,
                     skipped=len(actions) - sent, halt=halt, notes=notes, steps_left=self.steps_left())
+        if shifted and self.log_shift:
+            self.log({"kind": "grip_shift", "arm": arm,
+                      "width_mm": [round(w * 1000, 1) for w in (previous_width, self.held_width[arm])]})
         self.log({"kind": "goto", "arm": arm, "target": list(map(float, point)), "angles": list(want),
                   "steps": move.steps, "err_mm": round(move.err_mm, 1), "err_deg": round(err_deg, 1),
                   "lag_mm": round(1000 * lag, 1), **({"held": way} if way else {}), "path": plan.kind,

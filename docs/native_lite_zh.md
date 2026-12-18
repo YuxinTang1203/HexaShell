@@ -62,3 +62,51 @@ python -m hexashell.runtime.shadow "$EPISODE_DIR" --group-size 3
 python -m bench.group_sensitivity "$EPISODE_DIR" 54 --size 3
 python -m pytest -q tests/test_shadow.py tests/test_grouping.py
 ```
+
+## 第三阶段　可选的动作回执提示
+
+以原生 Agent 为决策者。提示只放进已有 Python 单元的回执，同一轮最多补充一次。没有新增模型调用、机器人接口、自动观察或动作。默认关闭，不改变任务卡。开启任一提示会同时启用后台记录。记录写入失败后停用本局增强。
+
+| 开关 | 证据和触发条件 | 不能据此推断 |
+|---|---|---|
+| grip | 复用原生宽度变化检测和 dropped。若回执已打印原生滑移或脱落提示，跳过同类提示。同一次夹持的宽度提醒只发一次 | 夹宽变化不证明物体掉落。脱落不证明落位失败 |
+| group | 已观察到释放或脱落、没有已关联的持物候选、当前单元测齐且出现一组和一个孤立编号。下一次明确夹持前只发一次 | 不判断真正的物体数、原物身份、放稳、层序或成功 |
+| budget | 释放或脱落后，时间剩余至多四分之一，同一物理步至少三轮检查且测量证据未更新。每局最多一次。也会在其他提醒后补充剩余时间、轮次与物理步 | 新的视角、图片或预演仍可能有价值，是否继续由 Agent 决定 |
+
+时间取扣除网关损失后的 Agent 预算与总截止时间中较小者。环境已结束或没有剩余轮次、时间、物理步时，停止追加建议。实验配置指定本局是否适合分组判断。分组只适用于已知数量的同组目标，不支持带干扰物的混合测量。不要在混合任务队列上全局设置 group。
+
+### 运行方式
+
+在原有 RoboDojo 启动环境中设置以下变量，保持原启动命令。各项可单独启用。初次评估推荐预览模式，建议仅写入 shadow.jsonl 的 feedback 字段。需要向 Agent 展示时设置 HEXASHELL_FEEDBACK_PREVIEW=0。实际生效的反馈配置在 result.json 的 settings.feedback。
+
+```bash
+export HEXASHELL_FEEDBACK_PREVIEW=1
+export HEXASHELL_FEEDBACK=grip,budget
+
+# 仅在本局所有待测目标应组成一组且已知为三个时使用
+export HEXASHELL_GROUP_SIZE=3
+export HEXASHELL_FEEDBACK=grip,group,budget
+
+# 取消全部增强
+unset HEXASHELL_FEEDBACK HEXASHELL_GROUP_SIZE HEXASHELL_FEEDBACK_PREVIEW HEXASHELL_SHADOW
+```
+
+### 证据与局限
+
+六局存档只按事件先后生成预览，未让模型重新选择动作。旧日志没有结构化 grip_shift 事件，无法统计未打印的夹内变化。用成功 HTTP 请求耗时和单元耗时估算时间，缺少精确的逐单元网关返还、运行开销与总截止时间。旧日志的预算触发点是估计值。
+
+| 历史局 | 预览结果 |
+|---|---|
+| 1、2 | 无提示，未配置 group |
+| 3、6 | 无提示 |
+| 4 | 第 21 个单元报告编号 3 分离，属于正常中间进度 |
+| 5 | 第 34 个单元原生已经报告脱落。第 50 个单元只打印了部分动作字段，补充可能脱落。第 54 个单元报告编号 1 分离。第 59 个单元记录到同一步的三轮检查，估计还剩 1122 秒 |
+
+另对第二阶段 24 份 CPU 事件重放提示规则。12 个漏放样本触发 10 次分离提示，另 2 个重复几何保持未知。12 个放稳样本没有触发提示。这里没有重新调用模型，也没有验证提示能改善任务成功率。
+
+脚本测试用模拟夹爪验证宽度事件，再用注入的宽度事件分别对照关闭、只记录、显示提示三种模式。关闭与预览的模型输入相同，显示时下一轮可见提示。三组固定动作轨迹一致。自由 Agent 的行为和额外消耗仍需配对评估。
+
+```bash
+python -m bench.feedback_replay "$EPISODE_DIR" --group-size 3
+python -m pytest -q tests/test_feedback.py tests/test_shadow.py tests/test_grouping.py
+```
