@@ -14,6 +14,12 @@ case "${1:-}" in
         export PYTHONPATH="$PYTHONPATH:$PWD"
         exec "$python" -Bu "$repo/bench/world_audit.py"
         ;;
+    continuity)
+        cd "$workspace/RUA-CPU7"
+        export PYTHONPATH="$PYTHONPATH:$PWD"
+        "$python" -Bu "$repo/bench/placement_capture.py" "$repo/results/continuity" --evidence
+        exec "$python" -B "$repo/bench/continuity_audit.py" "$repo/results/continuity"
+        ;;
     placement)
         cd "$workspace/RUA-CPU7"
         export PYTHONPATH="$PYTHONPATH:$PWD"
@@ -29,5 +35,5 @@ case "${1:-}" in
             verify) exec "$python" -Bu "$repo/bench/recovery_verify.py" "$repo/results/paired-live" ;;
         esac
         ;;
-    *) echo "Usage: bash bench/lite_cpu.sh world|placement|dry|live|verify" >&2; exit 2 ;;
+    *) echo "Usage: bash bench/lite_cpu.sh world|continuity|placement|dry|live|verify" >&2; exit 2 ;;
 esac

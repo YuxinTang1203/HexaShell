@@ -78,7 +78,7 @@ def test_dual_arm_association_is_not_identity():
     driver = NS(
         grip_goal=dict.fromkeys(arms, 0),
         held_thing=dict.fromkeys(arms, (3, "block")),
-        caught=dict.fromkeys(arms, 1),
+        caught=dict.fromkeys(arms, (None, 1)),
         carrying=lambda arm: True,
         holding=lambda arm: True,
     )

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from .grouping import batch, grouping
-from .world import Track
+from .world import Track, carry_history
 
 
 class Shadow:
@@ -16,6 +16,7 @@ class Shadow:
     def __init__(self):
         self.sightings = {}
         self.tracks = {}
+        self.grasps = {}
         self.current = set()
         self.observed = set()
         self.changed = False
@@ -109,6 +110,7 @@ class Shadow:
             "turns_since_grip": None if self.last_grasp is None else turn - self.last_grasp,
             "candidates": self.candidates.copy(),
             "changes": self.changes,
+            "grasps": self.grasps,
             "world": {key: track.report(key in self.current) for key, track in self.tracks.items()},
             "last_seen": self.sightings.copy(),
             "hands": self.hands.copy(),
@@ -143,6 +145,7 @@ class Shadow:
                     )
                     event = dict(event, stale=bool(stale))
                 self.event(event)
+            self.grasps = carry_history(self.grasps, call)
             self.hands = call["hands"].copy()
             self.candidates = {
                 side: h["candidate"] for side, h in self.hands.items() if h["candidate"] is not None

@@ -35,6 +35,7 @@ def hands(host):
             "reading": reading.gripper,
             "holding": driver.holding(side),
             "pick": pick,
+            "caught_step": driver.caught[side][1] if driver.caught[side] is not None else None,
             "carried": ids,
             "candidate": candidate,
         }
@@ -42,7 +43,7 @@ def hands(host):
 
 
 def _appearance(thing, snap):
-    if snap is None or snap.pictures_behind or not thing.found or thing.warning:
+    if snap is None or snap.pictures_behind or not thing.found:
         return {}
     if not thing.seq or (thing.seq, thing.step) != (snap.seq, snap.step):
         return {}
@@ -61,10 +62,16 @@ def _appearance(thing, snap):
     return result
 
 
-def measure(thing, snap=None):
+def measure(thing, snap=None, scene=None):
+    record = scene.records.get(thing.id) if scene is not None else None
+    # Scene stores a height for single-view fits only when it used the prior height.
+    retained = None
+    if len(thing.views) == 1 and record is not None and record.thing is thing:
+        retained = record.height is not None
     return {
         "kind": "measure",
         "rgb_iqr": _appearance(thing, snap),
+        "retained_height": retained,
         "id": thing.id,
         "found": thing.found,
         "step": thing.step,
@@ -132,7 +139,7 @@ class Observer:
                 after = host.snap
                 self.index += 1
                 if isinstance(result, Thing):
-                    self.events.append(measure(result, after))
+                    self.events.append(measure(result, after, host.scene))
                 receipt = None
                 if isinstance(result, Move):
                     receipt = {
