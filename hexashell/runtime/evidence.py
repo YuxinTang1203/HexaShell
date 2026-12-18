@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 
+import numpy as np
+
 from ..kernel.host import CallFailed, Stop
 from ..robot.results import Grip, Move, Thing
 from .records import _plain
@@ -39,9 +41,30 @@ def hands(host):
     return result
 
 
-def measure(thing):
+def _appearance(thing, snap):
+    if snap is None or snap.pictures_behind or not thing.found or thing.warning:
+        return {}
+    if not thing.seq or (thing.seq, thing.step) != (snap.seq, snap.step):
+        return {}
+    result = {}
+    for cam, mask in thing.masks.items():
+        image = snap.images.get(cam)
+        if cam not in thing.views or mask.seq != thing.seq or mask.cam != cam:
+            continue
+        if mask.frame_id != thing.frame_ids.get(cam, ""):
+            continue
+        if image is None or image.shape[:2] != mask.pixels.shape or mask.pixels.dtype != bool:
+            continue
+        pixels = image[mask.pixels]
+        if len(pixels):
+            result[cam] = np.percentile(pixels, [25, 75], axis=0).tolist()
+    return result
+
+
+def measure(thing, snap=None):
     return {
         "kind": "measure",
+        "rgb_iqr": _appearance(thing, snap),
         "id": thing.id,
         "found": thing.found,
         "step": thing.step,
@@ -109,7 +132,7 @@ class Observer:
                 after = host.snap
                 self.index += 1
                 if isinstance(result, Thing):
-                    self.events.append(measure(result))
+                    self.events.append(measure(result, after))
                 receipt = None
                 if isinstance(result, Move):
                     receipt = {

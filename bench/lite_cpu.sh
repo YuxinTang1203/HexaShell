@@ -9,6 +9,11 @@ export CUDA_VISIBLE_DEVICES="" MUJOCO_GL=disable OPENBLAS_NUM_THREADS=1 OMP_NUM_
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH="$repo:$repo/tests:$workspace/HexaShell-counterexamples/.venvs/mj:$workspace/RUA-v2.14/bench/gaph_physics"
 case "${1:-}" in
+    world)
+        cd "$workspace/RUA-CPU7"
+        export PYTHONPATH="$PYTHONPATH:$PWD"
+        exec "$python" -Bu "$repo/bench/world_audit.py"
+        ;;
     placement)
         cd "$workspace/RUA-CPU7"
         export PYTHONPATH="$PYTHONPATH:$PWD"
@@ -24,5 +29,5 @@ case "${1:-}" in
             verify) exec "$python" -Bu "$repo/bench/recovery_verify.py" "$repo/results/paired-live" ;;
         esac
         ;;
-    *) echo "Usage: bash bench/lite_cpu.sh placement|dry|live|verify" >&2; exit 2 ;;
+    *) echo "Usage: bash bench/lite_cpu.sh world|placement|dry|live|verify" >&2; exit 2 ;;
 esac
