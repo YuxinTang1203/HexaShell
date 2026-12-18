@@ -631,6 +631,30 @@ class Driver:
                 math.degrees(angle_between(pose[:3, :3], start[:3, :3])))
 
     # -- goto ------------------------------------------------------------------------------------
+    carry_route: Callable | None = None
+
+    def _via_actions(self, arm, start, goal_q, pose, via, speed, span, things):
+        """Solve the entire alternative before dispatching a single action."""
+        chain = self.chains[arm]
+        q, actions = start, []
+        for i, point in enumerate([*via, pose[:3, 3]]):
+            target = homogeneous(pose[:3, :3], point)
+            leg, _ = ik.line_path(chain, q, goal_q if i == len(via) else None, target, speed)
+            if leg is None:
+                return
+            actions.extend(ik.actions_for(leg, speed))
+            q = leg.waypoints[-1]
+        left = self.steps_left()
+        if left is not None and len(actions) + SETTLE_ACTIONS > left:
+            return
+        if self._path_hit(arm, [start, *actions], span, things, pose[:3, 3]):
+            return
+        other = other_arm(arm)
+        theirs = link_points(self.chains[other], self.now.arms[other].joints)
+        if any(arm_gap(link_points(chain, q), theirs) < NEAR_ARM_M for q in actions):
+            return
+        return actions
+
     def goto(self, arm: str, xyz=None, *, by=None, pitch=None, yaw=None, roll=None, grip=None,
              path: str = "auto", dry_run: bool = False, things: Sequence[Solid] = (), contact: bool = False,
              gentle: bool = False) -> Move:
@@ -676,7 +700,8 @@ class Driver:
                 and abs(wrap_deg(want[1] - alias[0])) <= ALIAS_DEG):
             kept = want[1]
             want = (want[0], wrap_deg(alias[1] + want[1] - alias[0]), want[2])
-        if all(abs(wrap_deg(a - b)) <= SAME_DEG for a, b in zip(want, cur)):
+        same = all(abs(wrap_deg(a - b)) <= SAME_DEG for a, b in zip(want, cur))
+        if same:
             held = self.aim[arm] if self.aim[arm] is not None else pose_now[:3, :3]
             target = homogeneous(held, point)
         else:
@@ -775,6 +800,31 @@ class Driver:
         closing = goal_grip is not None and goal_grip <= 0.05 and not self.squeezing(arm)
         actions = ik.actions_for(plan, speed, empty=self.holding(arm) is False and not closing)
         hit = self._path_hit(arm, [q_now, *actions], span, things, point)
+        kind, route = plan.kind, None
+        if (self.carry_route and path == "auto" and kind == "line" and same and not contact
+                and np.linalg.norm(final_pose[:2, 3] - pose_now[:2, 3]) > ik.POS_TOL
+                and grip is None and self.pair is None and self.carrying(arm) and rank[0] == 0
+                and angle_between(pose_now[:3, :3], final_pose[:3, :3]) <= math.radians(REACH_DEG)):
+            try:
+                route = self.carry_route(arm, final_pose[:3, 3], REACH_M, hit)
+                if route and route["via"]:
+                    detour = self._via_actions(arm, q_now, sol.q, final_pose, route["via"], speed, span, things)
+                    if detour:
+                        detail = f"direct gap {route['direct_mm']} mm, " if route["direct_mm"] is not None else ""
+                        notes.append(f"Auto carry: {detail}via z={route['via'][0][2]:.3f} m"
+                                     + (" (historical obstacles)" if route["stale"] else ""))
+                        actions, kind, hit = detour, "overflight", None
+                    else:
+                        route.update(via=[], gap_mm=route["direct_mm"])
+                        route.pop("crossing_mm", None)
+            except Exception as exc:  # noqa: BLE001 - optional planning fails back before any motion
+                self.log({"kind": "route_error", "error": str(exc)})
+                notes.append("Carry estimate unavailable, using native path")
+                route = None
+        evidence = {} if not route else {
+            "route": route, "clearance": route["gap_mm"],
+            "clearance_sources": route["sources"], "clearance_stale": route["stale"],
+        }
         if hit:
             notes.append(f"on the way {hit_words(hit)} and may hit it - lift first, or come from above")
         if dry_run:
@@ -785,7 +835,7 @@ class Driver:
             at = final_pose[:3, 3]
             return Move(arm=arm, reached=True, moved=False, target=tuple(point), target_angles=want,
                         at=tuple(at), angles=display_angles(final_pose[:3, :3]), steps=len(actions) + 2,
-                        path=plan.kind, dry_run=True, notes=notes, steps_left=self.steps_left())
+                        path=kind, **evidence, dry_run=True, notes=notes, steps_left=self.steps_left())
 
         if self.pair is not None:
             actions = self.pair.agree(arm, actions, q_now)
@@ -927,14 +977,14 @@ class Driver:
                     target=tuple(round(float(v), 4) for v in point), target_angles=want,
                     at=tuple(round(float(v), 4) for v in pose[:3, 3]), angles=display_angles(pose[:3, :3]),
                     err_mm=1000 * err_m, err_deg=err_deg, steps=self.actions - start_actions,
-                    path=plan.kind, blocked=blocked, dropped=bool(dropped), lag_mm=1000 * lag,
+                    path=kind, **evidence, blocked=blocked, dropped=bool(dropped), lag_mm=1000 * lag,
                     skipped=len(actions) - sent, halt=halt, notes=notes, steps_left=self.steps_left())
         if shifted and self.log_shift:
             self.log({"kind": "grip_shift", "arm": arm,
                       "width_mm": [round(w * 1000, 1) for w in (previous_width, self.held_width[arm])]})
         self.log({"kind": "goto", "arm": arm, "target": list(map(float, point)), "angles": list(want),
                   "steps": move.steps, "err_mm": round(move.err_mm, 1), "err_deg": round(err_deg, 1),
-                  "lag_mm": round(1000 * lag, 1), **({"held": way} if way else {}), "path": plan.kind,
+                  "lag_mm": round(1000 * lag, 1), **({"held": way} if way else {}), "path": kind,
                   "planned": len(actions), **({"kept_yaw": kept} if kept is not None else {}),
                   **({"dropped": True} if dropped else {}), **({"stopped": stop, "sent": sent} if stop else {}),
                   **({"contact": True} if contact else {}), **({"halt": halt} if halt else {})})

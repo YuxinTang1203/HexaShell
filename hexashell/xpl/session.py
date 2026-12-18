@@ -6,6 +6,7 @@ The robot calls are answered by :class:`hexashell.robot.host.RobotHost`; the tas
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import numpy as np
@@ -17,10 +18,16 @@ from ..runtime.session import Attach, Session
 from ..state import CAMERAS, Snapshot, parse_obs
 from .bridge import Bridge
 
-
 FRESHNESS_GUIDE = ("robot.things lists saved measurements. Each Thing has .last_seen_step and .current "
                    "(same synchronized frame as now). Old coordinates remain readable. "
                    "robot.measure(thing) returns a new measurement. robot.state().step is the current step.")
+
+
+NATIVE_EXAMPLES = """Remeasure by assigning the returned Thing. The old variable keeps its old coordinates.
+obj = robot.measure(obj)
+After closing, check whether the gripper is holding something before transporting it.
+grasp = robot.gripper("right", 0)
+print(grasp.holding)"""
 
 
 class RoboDojoSession(Session):
@@ -35,10 +42,14 @@ class RoboDojoSession(Session):
         self.rec = None
         self.observer = None
         self.queries = None
+        self.inline = False
+        self.routing = os.getenv("HEXASHELL_GAPH_ROUTING") == "1"
+        self._updates = {}
 
     # -- lifetime ------------------------------------------------------------------------------
     def open(self, settings, rec, attach: Attach) -> None:
         self.rec = rec
+        self._updates.clear()
         seq, obs = self.bridge.latest()
         if obs is None:
             raise RuntimeError("no observation to start from")
@@ -50,17 +61,17 @@ class RoboDojoSession(Session):
         if self.observer and self.observer.physical and not self.observer.feedback.preview:
             self.proxy = ("hexashell.robot.physical_both_proxy" if settings.two_hands
                           else "hexashell.robot.physical_proxy")
-        import os
         # Keep observer experiments isolated and allow an explicit empty native control.
+        self.inline = os.getenv("HEXASHELL_INLINE") == "1" and not self.observer
         names = os.getenv("HEXASHELL_QUERIES", "" if self.observer else "openvl,gaph,pos").strip()
         if names:
             if self.observer:
                 raise ValueError("Run query-only trials with HEXASHELL_FEEDBACK and HEXASHELL_SHADOW disabled")
             from ..runtime.queries import Queries
-            self.queries = Queries(names)
+            self.queries = Queries(names, inline=self.inline)
             family = "gaph" if "gaph" in self.queries.modules else "query"
             self.proxy = f"hexashell.robot.{family}{'_both' if settings.two_hands else ''}_proxy"
-            rec.event({"kind":"query_config","modules":sorted(self.queries.modules)})
+            rec.event({"kind":"query_config","inline":self.queries.inline,"modules":sorted(self.queries.modules)})
         self.host = RobotHost(self.bridge, first, scene=scene, log=self._event if self.observer else rec.event, attach=attach,
                               on_step=self._log_state, speed=speed_named(settings.motion),
                               two_hands=settings.two_hands)
@@ -104,6 +115,45 @@ class RoboDojoSession(Session):
         return self.bridge.verdict
 
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+        if name == "goto" and self.routing and self.queries and "gaph" in self.queries.modules:
+            from functools import partial
+
+            from ..runtime.inline import carry_route
+            driver = self.host.driver
+            previous = driver.carry_route
+            driver.carry_route = partial(carry_route, self.queries, self.host)
+            try:
+                result = self._dispatch(name, args, kwargs)
+            finally:
+                driver.carry_route = previous
+        else:
+            result = self._dispatch(name, args, kwargs)
+        if self.inline or (self.queries and self.queries.inline):
+            if name == "things":
+                result._refreshable = True
+            elif name == "measure" and result.id:
+                self._updates[("measure", result.id)] = result
+            elif name == "gripper":
+                if result.goal <= 0.05:
+                    self._updates[("gripper", result.arm)] = result
+                elif not (self.queries and self.queries.pos):
+                    self._updates.pop(("gripper", result.arm), None)
+            elif name in ("goto", "both", "home") and not kwargs.get("dry_run"):
+                self._updates[("motion", None)] = True
+        return result
+
+    def cell_note(self):
+        if not self._updates:
+            return None
+        changes, self._updates = self._updates, {}
+        try:
+            from ..runtime.inline import cell_evidence
+            return cell_evidence(self.host, self.queries, changes)
+        except Exception as exc:  # noqa: BLE001 - optional evidence must not abort an episode
+            self.rec.event({"kind": "query_capture_error", "error": str(exc)})
+            return None
+
+    def _dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
         if self.observer is not None and self.observer.active:
             return self.observer.dispatch(self.host, name, args, kwargs)
         if self.queries and name == "query":
@@ -143,6 +193,12 @@ class RoboDojoSession(Session):
             except Exception as exc:
                 self.queries.shadow.current.clear()
                 self.rec.event({"kind":"query_capture_error","error":str(exc)})
+        if self.queries and self.queries.inline and name in ("measure","state","goto"):
+            try:
+                from ..runtime.inline import annotate
+                annotate(self.queries,self.host,name,result,kwargs)
+            except Exception as exc:
+                self.rec.event({"kind":"query_capture_error","error":str(exc)})
         return result
 
     def observation_frame(self):
@@ -152,6 +208,9 @@ class RoboDojoSession(Session):
     def card(self, settings) -> tuple[str, dict]:
         text, used = cards.task_card(self.first, with_ladder=settings.ladder, with_skill=settings.skills)
         text += "\n" + FRESHNESS_GUIDE + "\n"
+        if os.getenv("HEXASHELL_NATIVE_EXAMPLES") == "1":
+            text += NATIVE_EXAMPLES + "\n"
+            used["native_examples"] = True
         if self.observer and self.observer.physical and not self.observer.feedback.preview:
             from ..runtime.physical import GUIDE
             text += "\n" + GUIDE + "\n"

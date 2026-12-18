@@ -203,7 +203,7 @@ class Components:
         return out
 
 
-def episode(job):
+def episode(job, *, probe=None, modules="openvl", inline=False):
     from test_carry import DOWN, _GripTable, _TableHost
     from test_vision import _hover_q, on_table
 
@@ -248,7 +248,7 @@ def episode(job):
                 if e["kind"]=="query_capture_error": raise RuntimeError(e)
             session.rec=SimpleNamespace(event=log)
             if visual:
-                session.queries=Queries("openvl")
+                session.queries=Queries(modules,inline=inline)
             def call(name,*args,**kw):
                 return session.dispatch(name,args,kw)
             def status(result):
@@ -265,6 +265,8 @@ def episode(job):
                 )
                 masks = sorted(call("find", "head", query), key=lambda m: m.centroid)
                 results = [(m, call("measure", m)) for m in masks]
+                if probe is not None and phase in ("return", "retreat"):
+                    probe(session,initial[0],[t for m,t in results if t.found],phase)
                 visible = {
                     i: b
                     for i, b in enumerate(boxes)

@@ -238,7 +238,8 @@ class Path:
 
 def line_path(chain: ArmChain, q_start, goal_q, goal_pose: np.ndarray,
               speed: Speed = SPEEDS["v1"]) -> tuple[Path | None, str]:
-    """A straight line of the grasp point from where ``q_start`` puts it to ``goal_pose``."""
+    """Straight travel to ``goal_pose``. For intermediate waypoints ``goal_q=None``
+    keeps the continuous solution instead of snapping to a pre-solved joint target."""
     start_pose = chain.grasp_pose(q_start)
     dist = float(np.linalg.norm(goal_pose[:3, 3] - start_pose[:3, 3]))
     turn = angle_between(start_pose[:3, :3], goal_pose[:3, :3])
@@ -252,7 +253,7 @@ def line_path(chain: ArmChain, q_start, goal_q, goal_pose: np.ndarray,
         pose[:3, :3] = slerp(start_pose[:3, :3], goal_pose[:3, :3], t)
         pose[:3, 3] = (1 - t) * start_pose[:3, 3] + t * goal_pose[:3, 3]
         sol = refine(chain, pose, q, iterations=60)
-        if i == n and float(np.max(np.abs(sol.q - goal_q))) < 0.05:
+        if i == n and goal_q is not None and float(np.max(np.abs(sol.q - goal_q))) < 0.05:
             # same branch: end exactly on the goal the solver chose and checked. Solved again, the
             # last waypoint can come out a hair lower and fail the table check at the height limit
             # (R0: 22 straight descents to exactly 1.5 cm refused "100% of the way").

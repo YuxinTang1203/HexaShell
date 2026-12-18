@@ -30,7 +30,8 @@ LEGACY_GAPH = "robot.query('gaph', a, base, offset=(0,0), yaw=0) previews a fitt
 
 
 class Queries:
-    def __init__(self, names):
+    def __init__(self, names, *, inline=False):
+        self.inline = inline
         self.modules = frozenset(n.strip() for n in names.split(",") if n.strip())
         if not self.modules or self.modules - HELP.keys():
             raise ValueError("HEXASHELL_QUERIES expects openvl,gaph,pos or a subset")
@@ -46,6 +47,10 @@ class Queries:
             ]
             + [text for name, text in HELP.items() if name in self.modules]
         )
+
+        if inline:
+            from .inline import GUIDE
+            self.api_guide="\n".join(GUIDE[k] for k in GUIDE if k in self.modules)
 
     @property
     def guide(self):

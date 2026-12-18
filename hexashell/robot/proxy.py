@@ -51,7 +51,9 @@ class Robot:
         the motion starts - open on the approach with it, but let go of a held object with
         gripper() once there (with grip= it would let go at the start).  path: 'auto' (a straight
         line, else a joint swing that keeps the grasp point within 3 cm of it), 'line', or 'swing'
-        (any joint swing).  dry_run=True only checks reachability (no motion, no steps).
+        (any joint swing). With GAPH routing enabled, auto can lift a carried object over
+        measured obstacles. Inspect .path and .route with dry_run=True (no motion, no steps).
+        Use line for a straight path even when the estimated clearance is negative.
         Returns a Move (.reached, .blocked, .lag_mm, .at, .angles, .steps).  A pose that cannot be
         reached raises NotExecuted (nothing moves); a dry run reports it instead; a height up to 5 mm
         too low for the fingertips to clear the table is raised to the lowest that clears it.  A move
@@ -69,7 +71,13 @@ class Robot:
         Returns a Grip (.opening, .width_m, .holding: True, False, or None when the fingers did not
         close).  Closing keeps squeezing until changed.  An open of a gripper that holds something
         that stops well short, less than 2 cm wider than what it held, raises Blocked (it may still
-        be caught between the fingers)."""
+        be caught between the fingers).
+
+        After approaching the target, check the close before carrying it:
+            grasp = robot.gripper("right", 0)
+            print(grasp.holding)
+        False means an empty grasp. None does not confirm a grasp.
+        """
         return self._call("gripper", (arm, opening), {})
 
     def home(self, arm="both"):
@@ -97,8 +105,26 @@ class Robot:
         different cameras, or a Thing measured before (re-measured where it is now).
         cams: 'auto' (all cameras that see it) or a list of camera names.  Returns a Thing
         (.center, .top, .size, .grip_yaw, .on_z, .views).
+
+        A measure result is a snapshot. For example, if the
+        first saved Thing is your target:
+            obj = robot.things[0]
+            obj = robot.measure(obj)
+            if obj.found and obj.current:
+                print(obj.center)
         """
-        return self._call("measure", (target,), dict(cams=cams))
+        result = self._call("measure", (target,), dict(cams=cams))
+        if (getattr(target, "_refreshable", False) and result.current
+                and target.id and target.id == result.id
+                and result.identity not in ("conflict", "uncertain")):
+            # Refresh only the list entry passed by the caller. Older measurements
+            # returned by measure() remain independent, including their frame stamps.
+            from dataclasses import fields
+
+            from .results import Thing
+            for field in fields(Thing):
+                setattr(target, field.name, getattr(result, field.name))
+        return result
 
     def to_world(self, cam, xy, *, z=None, pair=None):
         """The world point seen at pixel ``xy`` of camera ``cam``.
@@ -150,8 +176,15 @@ class Robot:
 
     @property
     def things(self):
-        """Latest saved measurement per object. Check .current and .last_seen_step for freshness."""
-        return self._call("things", (), {})
+        """Latest saved measurements. In inline mode remeasuring a list entry can
+        refresh it in place. This tracks the measured candidate, not proof of
+        continuity. Use obj.snapshot() to keep the prior observation.
+        Always check .current and the returned identity evidence."""
+        items = self._call("things", (), {})
+        if getattr(items, "_refreshable", False):
+            for item in items:
+                item._refreshable = True
+        return items
 
     def __repr__(self) -> str:
         return ("robot: goto, gripper, home, wait | find, measure, to_world, to_pixel | "

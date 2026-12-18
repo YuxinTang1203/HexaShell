@@ -147,3 +147,44 @@ def clearance(item, start, goal, obstacles):
         "by_id_mm": {key: round(gap * 1000, 3) for key, gap in gaps.items()},
         "scope": "Fixed-orientation object box, table and listed objects only. Axis gaps, not arm or finger clearance.",
     }
+
+
+def overflight(item, bottom_z, tcp_z, obstacles):
+    """TCP height at zero vertical gap with each box, for fixed orientation."""
+    drop = tcp_z - bottom_z + (item.get("err_mm") or 0) / 1000
+    return {
+        k: round(float(box["center"][2] + _extent(box)[2] + drop), 4)
+        for k, box in obstacles.items()
+    }
+
+
+def carry_route(item, start, tcp, goal, obstacles, margin):
+    """Compare direct travel with a lift across only the intersected boxes."""
+    def gap(a, b):
+        return clearance(item, start + (a - tcp), start + (b - tcp), obstacles)
+
+    direct = gap(tcp, goal)
+    result = {"direct_mm": direct["gap_mm"], "via": [], "gap_mm": direct["gap_mm"]}
+    hits = {k: box for k, box in obstacles.items() if direct["by_id_mm"][k] <= 0}
+    if not hits:
+        return result
+    bottom = start[2] - _extent(item)[2] + (item.get("err_mm") or 0) / 1000
+    limits = overflight(item, bottom, tcp[2], hits)
+    z = max(tcp[2], goal[2], max(limits.values()) + margin)
+    a, b = (np.array([*p[:2], z]) for p in (tcp, goal))
+    crossing = gap(a, b)
+    if crossing["gap_mm"] <= 0:
+        return result
+    # Vertical legs only leave/approach the endpoints. Keep any estimated
+    # endpoint overlap visible and reject new overlaps on either leg.
+    minimum = crossing["gap_mm"]
+    for point, high in ((tcp, a), (goal, b)):
+        leg = gap(point, high)
+        endpoint = gap(point, point)["by_id_mm"]
+        if any(v < min(0, endpoint[k]) for k, v in leg["by_id_mm"].items()):
+            return result
+        minimum = min(minimum, leg["gap_mm"])
+    if minimum > direct["gap_mm"]:
+        via = [q.tolist() for p, q in ((tcp, a), (goal, b)) if p[2] < z]
+        result.update(via=via, gap_mm=minimum, crossing_mm=crossing["gap_mm"])
+    return result

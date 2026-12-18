@@ -50,6 +50,15 @@ class Move:
     alternatives: list[str] = field(default_factory=list)
     steps_left: int | None = None
 
+    clearance: float | None = None
+    clearance_sources: dict | None = None
+    clearance_stale: bool = False
+    route: dict | None = None
+
+    @property
+    def reachable(self) -> bool | None:
+        return self.reached if self.dry_run else None
+
     @property
     def ok(self) -> bool:
         return self.reached and not self.blocked and not self.dropped
@@ -65,6 +74,9 @@ class Move:
                 f"reachable, {self.steps} steps by {self.path}" if self.reached else "NOT reachable"
             )
             lines = [head + f"  target {goal}"]
+            if self.clearance is not None:
+                age = "historical" if self.clearance_stale else "current"
+                lines.append(f"  carried box gap {self.clearance:g} mm, {age} obstacle steps {self.clearance_sources}, fixed axes, excludes robot")
         elif not self.moved:
             lines = [f"Move {self.arm}: NOT executed — target {goal}"]
         elif self.reached and not self.blocked:
@@ -246,9 +258,21 @@ class Thing:
     step: int | None = None  # episode step of the pictures it was measured in
     frame_ids: dict[str, str] = field(default_factory=dict)  # camera -> Mask.frame_id of its outlines
 
+    identity: str | None = None
+    identity_reason: str | None = None
+    displacement: float | None = None
+
     def __post_init__(self):
         if not isinstance(self.masks, Views):
             self.masks = Views(self.masks or {})
+
+    def snapshot(self):
+        """Detach the current measurement from an explicitly refreshed list entry."""
+        from copy import copy
+
+        saved = copy(self)
+        saved.__dict__.pop("_refreshable", None)
+        return saved
 
     @property
     def last_seen_step(self) -> int | None:
@@ -285,6 +309,12 @@ class Thing:
             tag = "current" if self.current else "historical"
             when = f"step {self.step}" if self.step is not None else f"frame {self.seq}"
             head += f" [{tag}, {when}]"
+        if self.identity:
+            head += f" identity={self.identity}"
+            if self.identity_reason:
+                head += f" ({self.identity_reason})"
+            if self.displacement is not None:
+                head += f" delta={self.displacement:g}mm"
         if self.warning:
             head += f"  ⚠ {self.warning}"
         size = "×".join(f"{v:.3f}" for v in self.size) if self.size else "?"
@@ -383,6 +413,8 @@ class Status:
     step: int | None
     step_limit: int | None
     arms: dict[str, ArmStatus]
+    progress: list | None = None
+    recent_closes: list | None = None
 
     @property
     def steps_left(self) -> int | None:
@@ -403,7 +435,12 @@ class Status:
 
     def __repr__(self) -> str:
         budget = "" if self.step is None else f"step {self.step} of {self.step_limit} ({self.steps_left} left)"
-        return "\n".join([budget] + [repr(a) for a in self.arms.values()])
+        lines=[budget] + [repr(a) for a in self.arms.values()]
+        if self.progress:
+            lines.append(f"Goals: {self.progress}")
+        if self.recent_closes:
+            lines.append(f"Closes (step, arm, mm, outcome): {self.recent_closes}")
+        return "\n".join(lines)
 
     __str__ = __repr__
 

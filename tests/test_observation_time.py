@@ -44,3 +44,56 @@ assert new.current and new.last_seen_step==1 and not a.current""")
         assert not r.error, r.error
     finally:
         k.close()
+
+
+def test_native_examples_use_returned_values(tmp_path):
+    from hexashell.robot.results import Grip
+    from hexashell.xpl.session import NATIVE_EXAMPLES
+
+    def dispatch(name, args, kwargs):
+        if name == "things":
+            return ThingList([Thing(1, "red", True, (0.1, 0.2, 0.3), 0.35)])
+        if name == "measure":
+            assert args[0].id == 1
+            return Thing(1, "red", True, (0.2, 0.2, 0.3), 0.35)
+        assert name == "gripper" and tuple(args) == ("right", 0)
+        return Grip("right", 0, 0, False)
+
+    k = Kernel(tmp_path, dispatch)
+    try:
+        snippets = [
+            line
+            for line in NATIVE_EXAMPLES.splitlines()
+            if line.startswith(("obj =", "grasp =", "print("))
+        ]
+        result = k.run(
+            "\n".join(
+                [
+                    "old = obj = robot.things[0]",
+                    *snippets,
+                    "assert obj.center[0] == .2 and old.center[0] == .1",
+                ]
+            )
+        )
+        assert not result.error, result.error
+        assert result.output.strip() == "False"
+    finally:
+        k.close()
+
+
+def test_native_examples_can_be_compared_without_changing_baseline(monkeypatch):
+    from types import SimpleNamespace
+
+    from hexashell.xpl.session import FRESHNESS_GUIDE, NATIVE_EXAMPLES, RoboDojoSession
+
+    monkeypatch.setattr(
+        "hexashell.xpl.session.cards.task_card", lambda *a, **kw: ("task", {})
+    )
+    session = RoboDojoSession(None, {})
+    settings = SimpleNamespace(ladder=False, skills=False)
+    monkeypatch.delenv("HEXASHELL_NATIVE_EXAMPLES", raising=False)
+    original, used = session.card(settings)
+    assert original == "task\n" + FRESHNESS_GUIDE + "\n" and not used
+    monkeypatch.setenv("HEXASHELL_NATIVE_EXAMPLES", "1")
+    augmented, used = session.card(settings)
+    assert augmented == original + NATIVE_EXAMPLES + "\n" and used["native_examples"]

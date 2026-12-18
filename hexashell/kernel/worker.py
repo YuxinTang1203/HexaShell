@@ -120,6 +120,8 @@ class Worker:
         if os.getenv("HEXASHELL_POS") == "1":
             from ..robot.query_proxy import PoS
             self.ns["pos"] = PoS(robot)
+            robot.history = self.ns["pos"].history
+            robot.progress = self.ns["pos"].check
         if hasattr(api, "Gaph"):
             self.ns["gaph"] = api.Gaph(robot)
         self.ns["__builtins__"]["help"] = _help

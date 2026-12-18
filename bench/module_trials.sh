@@ -7,6 +7,6 @@ out="$(realpath -m "$2")"
 cd "$ws/HexaShell-paired-v1"
 export PYTHONPATH="$repo:$repo/tests:$ws/HexaShell-counterexamples/.venvs/mj:$ws/RUA-v2.14/bench/gaph_physics:$PWD"
 export MUJOCO_GL=disable OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-cmd=("$ws/HexaShell/.venvs/research/bin/python" -Bu "$repo/bench/module_trials.py" "$1" "$out")
+cmd=("$ws/HexaShell/.venvs/research/bin/python" -Bu "$repo/bench/module_trials.py" "$1" "$out" "${@:3}")
 if [[ $1 == live* ]]; then exec "$ws/qwen-vpn/with-campus-qwen" "${cmd[@]}"; fi
 exec "${cmd[@]}"
