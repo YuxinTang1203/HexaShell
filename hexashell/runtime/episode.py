@@ -162,6 +162,7 @@ class Episode:
         self.info = session.info
         self.s = settings
         self.rec = Records(result_dir, session.info, name=session.record_name())
+        self.show_time = session.bench == "robodojo" and os.environ.get("HEXASHELL_SHOW_TIME") == "1"
         self.observer = None
         flags = os.environ.get("HEXASHELL_FEEDBACK", "").strip()
         if (flags or os.environ.get("HEXASHELL_SHADOW") == "1") and session.bench == "robodojo":
@@ -495,6 +496,8 @@ class Episode:
         moved = after is not None and before is not None and after != before
         status = [f"step {after} of {session.step_limit}" if after is not None else "",
                   f"reply {self.turns} of {self.s.max_turns}"]
+        if self.show_time:
+            status.append(f"{self._remaining_seconds() / 60:.1f} min left")
         if result.restarted:
             status.append("the Python session was restarted")
         text += "\n— " + " · ".join(x for x in status if x)
@@ -509,10 +512,10 @@ class Episode:
                                      "calls": result.calls, "step_before": before, "step_after": after,
                                      "turn": self.turns})
         if self.observer is not None and self.observer.active:
-            seconds = min(self.s.budget_s - self._agent_seconds(), self.deadline - time.monotonic())
+            seconds = self._remaining_seconds()
             limit = session.step_limit
             advice = self.observer.finish(
-                number, self.turns, after, round(max(0, seconds), 2),
+                number, self.turns, after, round(seconds, 2),
                 calls=[c["name"] for c in result.calls], visible=text, budget_s=self.s.budget_s,
                 turns_left=self.s.max_turns - self.turns,
                 steps_left=None if after is None or limit is None else max(0, limit - after),
@@ -586,9 +589,14 @@ class Episode:
         """Seconds since the episode opened, less what gateway failures took (given back up to one budget)."""
         return time.monotonic() - self.t_agent - min(self._lost_seconds(), self.s.budget_s)
 
+    def _remaining_seconds(self) -> float:
+        return max(0.0, min(self.s.budget_s - self._agent_seconds(), self.deadline - time.monotonic()))
+
     def _settings_record(self) -> dict[str, Any]:
         s = {f.name: getattr(self.s, f.name) for f in fields(self.s)}
         s.pop("api_key_file", None)
+        if self.show_time:
+            s["show_time"] = True
         if self.observer and self.observer.feedback:
             s["feedback"] = self.observer.feedback.settings()
         if self.gateway is not None:
