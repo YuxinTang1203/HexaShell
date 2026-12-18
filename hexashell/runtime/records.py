@@ -77,6 +77,7 @@ class Records:
         self._lock = threading.Lock()
         self._files: dict[str, Any] = {}
         self.t0 = time.time()
+        self.shadow = None
 
     def _append(self, name: str, record: dict[str, Any]) -> None:
         line = json.dumps(_plain(record), ensure_ascii=False)
@@ -89,6 +90,23 @@ class Records:
 
     def event(self, record: dict[str, Any]) -> None:
         self._append("events.jsonl", {"t": round(time.time() - self.t0, 3), **record})
+        if self.shadow is not None:
+            try:
+                self.shadow.event(record)
+            except Exception:
+                self._disable_shadow()
+
+    def _disable_shadow(self):
+        import logging
+        self.shadow = None
+        logging.getLogger(__name__).exception("Disabled passive episode recording")
+
+    def shadow_cell(self, number, turn, step, remaining_s):
+        try:
+            row = self.shadow.snapshot(number, turn, step, remaining_s=remaining_s)
+            self._append("shadow.jsonl", row)
+        except Exception:
+            self._disable_shadow()
 
     def state(self, record: dict[str, Any]) -> None:
         self._append("states.jsonl", record)

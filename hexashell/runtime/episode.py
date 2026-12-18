@@ -162,6 +162,9 @@ class Episode:
         self.info = session.info
         self.s = settings
         self.rec = Records(result_dir, session.info, name=session.record_name())
+        if os.environ.get("HEXASHELL_SHADOW") == "1" and session.bench == "robodojo":
+            from .shadow import Shadow
+            self.rec.shadow = Shadow()
         self.t0 = time.monotonic()
         # the budget is the agent's own time, from when the episode is open (a simulator may take minutes
         # to start): what gateway failures cost is given back, up to one more budget, so this is the
@@ -496,6 +499,8 @@ class Episode:
                                      "restarted": result.restarted, "seconds": round(result.elapsed, 2),
                                      "calls": result.calls, "step_before": before, "step_after": after,
                                      "turn": self.turns})
+        if self.rec.shadow is not None:
+            self.rec.shadow_cell(number, self.turns, after, round(max(0, self.s.budget_s - self._agent_seconds()), 2))
         if moved:
             self.rec.frames(f"cell{number:03d}", session.frames())
         return text
